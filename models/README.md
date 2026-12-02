@@ -15,6 +15,37 @@
 界面选择 Fusion 后直接显示“SPIF 版本”下拉框。命令行用 `--spif_version v1` 或 `--spif_version v2`，默认 v2。
 Stack 是独立的融合策略，不是 SPIF 的某个版本，也不接收版本参数。两版都保留原网络计算和 state_dict 参数键。
 
+## 可选的骨组织语义监督
+
+单模态 CycleGAN 可以在 base、structure 或 saliency 上额外挂载组织语义损失。训练界面在“输入图像类别”选择“标签输入”，在“必要配置”选择数据集根目录、教师权重及可选的训练划分。根目录中的 `trainA/` 存端面图块，`trainB/` 存 H&E 图块，启用方向的源域标签放在 `trainA_masks/` 或 `trainB_masks/`。此模式（`labeled_unaligned`）默认 `lambda_sem_A=1`、`lambda_sem_B=0`，对应端面→H&E 监督。普通 `unaligned` 模式两个权重均默认为 0。普通推理只加载生成器。
+
+以下 PowerShell 示例使用原分辨率 256×256 裁块教师，在仓库根目录运行。每个域的 `split.json` 让虚拟染色训练只读取教师训练划分，A 和 B 仍独立抽样。若只用前向语义，将反向权重设为 0，省略 `--teacher_A`。
+
+```powershell
+$datasetRoot = 'datasets\labeled_tissue'
+$teacherRoot = 'checkpoints\tissue_native256'
+.\.venv\Scripts\python.exe training\train.py --dataroot "$datasetRoot" --name bone_semantic_sp --gpu_ids 0 `
+  --model cycle_gan_single_none_structure --dataset_mode labeled_unaligned --input_nc 1 --output_nc 3 `
+  --source_split "$teacherRoot\block_face\split.json" --target_split "$teacherRoot\HE\split.json" `
+  --teacher_B "$teacherRoot\HE\best.pth" --lambda_sem_A 1 --teacher_A "$teacherRoot\block_face\best.pth" --lambda_sem_B 1 `
+  --preprocess crop --load_size 1024 --crop_size 256 --semantic_downsample 1
+```
+
+原始图块为 1024×1024。`preprocess=crop` 直接在图块和 PNG 标签上用相同坐标裁出 256×256，并同步翻转。此模式下 `load_size` 不参与重采样。生成器输出 256×256，冻结教师以相同尺度读取生成结果，与输入裁块的标签计算语义损失。教师接收 [0,1] RGB，端面先取灰度再复制三通道。
+
+旧目录 `bone_tissue_20261120` 保存整块缩至 256×256 训练的教师。两种教师有相同的输入张量形状，但旧教师的一个像素覆盖原图四个像素的边长。若将原尺度 256 裁块再缩四倍，教师只能看到 64×64 的输入，物理视野仍局限在该裁块内。
+
+教师可通过 [组织分割窗口](../launch_segmentation_gui.py) 的「分割训练」页或 `training/train_tissue.py` 独立训练。默认布局从同一根目录读取 `images/`、`masks/` 和 `label_map.json`。选择虚拟染色标签布局（`--layout labeled`）时，端面读取 `trainA/` 和 `trainA_masks/`，H&E 读取 `trainB/` 和 `trainB_masks/`，类别表仍放在根目录。以下命令按本次配置在新的输出目录重新训练。每轮保存逐类 IoU 和混淆矩阵，以前景类别的平均 IoU 选出 `best.pth`。此次留出集按图块划分，可能包含来自同一整图的相邻或重叠区域。
+
+```powershell
+$previousTeachers = 'checkpoints\bone_tissue_20261120'
+foreach ($domain in 'block_face','HE') {
+  .\.venv\Scripts\python.exe training\train_tissue.py --domain $domain --root "datasets\segmentation\$domain" `
+    --init "$previousTeachers\$domain\best.pth" --output "checkpoints\bone_tissue_repeat\$domain" `
+    --sampling native_crop --epochs 15 --size 256 --batch 16 --lr 0.0002 --seed 217
+}
+```
+
 ## 四个组成元素
 
 - 架构：`cycle_gan`（双向循环）、`cut`（单向对比）、`pix2pix`（配对监督）。骨干由 `netG` 选择。

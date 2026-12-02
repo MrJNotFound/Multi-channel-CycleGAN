@@ -127,4 +127,4 @@ class UTOMModel(CycleGANModel):
         self.loss_G = (self.loss_G_A + self.loss_G_B + self.loss_cycle_A +
                        self.loss_cycle_B + self.loss_idt_A + self.loss_idt_B +
                        self.loss_content)
-        self.loss_G.backward()
+        self.backward_generator_loss()

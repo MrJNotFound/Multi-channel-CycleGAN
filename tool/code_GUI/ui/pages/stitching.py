@@ -2,13 +2,15 @@ from collections import OrderedDict
 from dataclasses import replace
 from pathlib import Path
 
+import cv2
 from PyQt6.QtCore import QCoreApplication, QSignalBlocker, QTimer, Qt
 from PyQt6.QtWidgets import (
     QWidget, QHBoxLayout, QVBoxLayout, QLabel, QPushButton, QFileDialog, QComboBox, QSpinBox,
     QListWidget, QGroupBox, QDoubleSpinBox, QProgressBar, QSlider, QCheckBox,
 )
 
-from ...processing.images import fit_preview, read_image
+from ...processing.flat_field import load_flat_field
+from ...processing.images import fit_preview, read_image, write_image
 from ...processing.large_image_backend import estimate_stitching_parameters
 from ...processing.stitching import MosaicOptions, export_mosaics, local_preview_indices, render_mosaic
 from ..tasks import TaskThread, stop_tasks
@@ -24,6 +26,12 @@ class StitchingPage(QWidget):
         self._preview_max_size = 1000
         self.stitch_worker: TaskThread | None = None
         self.estimate_worker: TaskThread | None = None
+        self.flat_field_worker: TaskThread | None = None
+        self._flat_field_references: tuple[str, ...] = ()
+        self._flat_field_cache = OrderedDict()
+        self._flat_field_revision = 0
+        self._flat_field_reset_view = False
+        self._closing = False
         self._estimate_signature = None
         self._build_ui()
         self._hide_progress_timer = QTimer(self)
@@ -157,10 +165,33 @@ class StitchingPage(QWidget):
         self.chk_fill_gaps.toggled.connect(self._on_any_param_changed)
         param_layout.addWidget(self.chk_fill_gaps)
 
-        self.chk_blend_overlaps = QCheckBox("亮度色彩归一与重叠过渡")
-        self.chk_blend_overlaps.setToolTip("根据对应的重叠区域校正图块亮度和色差，然后渐变融合。")
+        self.chk_blend_overlaps = QCheckBox("重叠区渐变融合")
+        self.chk_blend_overlaps.setToolTip("对重叠区的图块像素做线性加权过渡。")
         self.chk_blend_overlaps.toggled.connect(self._on_any_param_changed)
         param_layout.addWidget(self.chk_blend_overlaps)
+
+        flat_field_row = QHBoxLayout()
+        flat_field_row.addWidget(QLabel("平场校正"))
+        self.cmb_flat_field = QComboBox()
+        self.cmb_flat_field.addItem("关闭", "off")
+        self.cmb_flat_field.addItem("从图块估计", "auto")
+        self.cmb_flat_field.addItem("使用空白场图", "reference")
+        self.cmb_flat_field.setToolTip(
+            "可选多张空白场图，平均并做高斯平滑后计算校正增益。\n"
+            "自动模式对同组图块的亮度取平均，再做高斯模糊估计照明。至少需要 4 张有效图块。"
+        )
+        self.cmb_flat_field.currentIndexChanged.connect(self._on_flat_field_mode_changed)
+        flat_field_row.addWidget(self.cmb_flat_field, 1)
+        param_layout.addLayout(flat_field_row)
+        self.btn_flat_field_reference = QPushButton("选择空白场图（可多选）")
+        self.btn_flat_field_reference.clicked.connect(self._choose_flat_field_reference)
+        self.btn_flat_field_reference.hide()
+        param_layout.addWidget(self.btn_flat_field_reference)
+        self.btn_export_flat_field = QPushButton("导出平场图…")
+        self.btn_export_flat_field.clicked.connect(self._export_flat_field)
+        self.btn_export_flat_field.setEnabled(False)
+        self.btn_export_flat_field.hide()
+        param_layout.addWidget(self.btn_export_flat_field)
 
         param_group.setLayout(param_layout)
         ctrl.addWidget(param_group)
@@ -183,9 +214,14 @@ class StitchingPage(QWidget):
 
         # 右侧预览窗口
         preview_layout = QVBoxLayout()
-        preview_title = QLabel("拼接预览")
+        preview_title = QLabel("拼接预览 · 当前图为中心的 3×3 邻域")
+        preview_title.setToolTip("显示当前图及周围相邻图；网格边缘或末组图像不足时缩小预览范围，不跨组取图。")
         preview_title.setStyleSheet("font-weight: bold; font-size: 14px; margin: 5px 0;")
         preview_layout.addWidget(preview_title)
+        self.lbl_flat_field_status = QLabel()
+        self.lbl_flat_field_status.setWordWrap(True)
+        self.lbl_flat_field_status.hide()
+        preview_layout.addWidget(self.lbl_flat_field_status)
 
         self.interactive_image = InteractiveImageLabel()
         preview_layout.addWidget(self.interactive_image, 1)
@@ -289,10 +325,111 @@ class StitchingPage(QWidget):
             self._on_auto_estimate_result(worker.result)
 
     def _stop_workers(self):
-        stop_tasks(self.estimate_worker, self.stitch_worker)
+        self._closing = True
+        stop_tasks(self.estimate_worker, self.stitch_worker, self.flat_field_worker)
 
     def _on_any_param_changed(self, *_):
         self._update_preview_for_current(reset_view=False)
+
+    def _on_flat_field_mode_changed(self, *_):
+        mode = self.cmb_flat_field.currentData()
+        self.btn_flat_field_reference.setVisible(mode == "reference")
+        self.btn_export_flat_field.setVisible(mode != "off")
+        self._on_any_param_changed()
+
+    def _choose_flat_field_reference(self):
+        directory = str(Path(self._flat_field_references[0]).parent) if self._flat_field_references else ""
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "选择与图块尺寸相同的空白场图（可多选）", directory,
+            "Images (*.png *.jpg *.jpeg *.bmp *.tif *.tiff)",
+        )
+        if paths:
+            self._flat_field_references = tuple(paths)
+            self.btn_flat_field_reference.setText(f"重选空白场图（{len(paths)} 张）")
+            self.btn_flat_field_reference.setToolTip("\n".join(paths))
+            self._clear_flat_field_cache()
+            self._on_any_param_changed()
+
+    def _clear_flat_field_cache(self):
+        self.btn_export_flat_field.setEnabled(False)
+        self._flat_field_revision += 1
+        self._flat_field_cache.clear()
+        self._flat_field_reset_view = False
+        if self.flat_field_worker is not None:
+            self.flat_field_worker.requestInterruption()
+
+    def _preview_flat_field(self, options, reset_view):
+        reference = options.flat_field_reference
+        group_size = options.rows * options.cols
+        start = self.current_index // group_size * group_size
+        group = tuple(self.image_paths[start:start + group_size]) if reference is None else ()
+        key = (self._flat_field_revision, reference, group)
+        if key in self._flat_field_cache:
+            self._flat_field_cache.move_to_end(key)
+            field, error = self._flat_field_cache[key]
+            if error:
+                raise ValueError(error)
+            return field
+
+        self._flat_field_reset_view |= reset_view
+        self.lbl_flat_field_status.setText("正在读取空白场图…" if reference else "正在从整组图块估计平场…")
+        if self.flat_field_worker is None:
+            def work(_progress, check_interrupted):
+                return load_flat_field(group, reference, check_interrupted)
+
+            worker = TaskThread(work, self)
+            self.flat_field_worker = worker
+            worker.finished.connect(lambda: self._on_preview_flat_field_finished(key))
+            worker.start()
+        return None
+
+    def _on_preview_flat_field_finished(self, key):
+        worker = self.flat_field_worker
+        self.flat_field_worker = None
+        worker.deleteLater()
+        if self._closing:
+            return
+        if not worker.cancelled and key[0] == self._flat_field_revision:
+            self._flat_field_cache[key] = worker.result, worker.error
+            if len(self._flat_field_cache) > 4:
+                self._flat_field_cache.popitem(last=False)
+        reset_view = self._flat_field_reset_view
+        self._flat_field_reset_view = False
+        if self.cmb_flat_field.currentData() != "off":
+            self._update_preview_for_current(reset_view=reset_view)
+
+    def _export_flat_field(self):
+        if not self.btn_export_flat_field.isEnabled():
+            return
+        try:
+            options = self._mosaic_options()
+            field = self._preview_flat_field(options, reset_view=False)
+        except ValueError as error:
+            show_info(self, str(error))
+            return
+        if field is None:
+            return
+
+        directory = Path(self.image_paths[self.current_index]).parent
+        dialog = QFileDialog(self, "导出平场图", str(directory / "flat_field.png"), "PNG Files (*.png)")
+        dialog.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
+        dialog.setDefaultSuffix("png")
+        if not dialog.exec():
+            return
+        destination = Path(dialog.selectedFiles()[0])
+        sources = (*self.image_paths, *self._flat_field_references)
+        if destination.suffix.lower() != ".png":
+            show_info(self, "请使用 PNG 格式导出平场图。")
+            return
+        if destination.resolve() in {Path(path).resolve() for path in sources}:
+            show_info(self, "输出路径会覆盖输入图像，请更换文件名或目录。")
+            return
+        try:
+            write_image(destination, field.background_image())
+        except (OSError, cv2.error) as error:
+            show_info(self, f"平场图导出失败：{error}")
+            return
+        show_info(self, f"已导出平场图\n{destination}")
 
     def _preview_tile(self, index):
         path = self.image_paths[index]
@@ -320,6 +457,7 @@ class StitchingPage(QWidget):
             return
         self.image_paths = list(files)
         self._preview_cache.clear()
+        self._clear_flat_field_cache()
         self.list_widget.clear()
         for p in files:
             self.list_widget.addItem(Path(p).name)
@@ -332,14 +470,17 @@ class StitchingPage(QWidget):
     def on_clear_list(self):
         self.image_paths.clear()
         self._preview_cache.clear()
+        self._clear_flat_field_cache()
         self.list_widget.clear()
         self.current_index = -1
         self.interactive_image.set_image(None, reset_view=True)
         self.lbl_image_info.setText("未选择图像")
+        self.lbl_flat_field_status.hide()
 
     def _on_image_selected(self, row: int):
         self.current_index = row
         if row == -1 or row >= len(self.image_paths):
+            self.btn_export_flat_field.setEnabled(False)
             self.lbl_image_info.setText("未选择图像")
             self.interactive_image.set_image(None, reset_view=True)
             return
@@ -349,6 +490,9 @@ class StitchingPage(QWidget):
         self._update_preview_for_current(reset_view=True)
 
     def _mosaic_options(self):
+        mode = self.cmb_flat_field.currentData()
+        if mode == "reference" and not self._flat_field_references:
+            raise ValueError("请先选择空白场图。")
         return MosaicOptions(
             rows=self.sp_grid_row.value(),
             cols=self.sp_grid_col.value(),
@@ -360,26 +504,45 @@ class StitchingPage(QWidget):
             direction_height=self.cmb_dir_height.currentText(),
             fill_gaps=self.chk_fill_gaps.isChecked(),
             blend_overlaps=self.chk_blend_overlaps.isChecked(),
+            flat_field=mode != "off",
+            flat_field_reference=self._flat_field_references if mode == "reference" else None,
         )
 
     def _update_preview_for_current(self, reset_view: bool = True):
+        self.btn_export_flat_field.setEnabled(False)
         if not 0 <= self.current_index < len(self.image_paths):
             self.interactive_image.set_image(None, reset_view=True)
+            self.lbl_flat_field_status.hide()
             return
-        options = self._mosaic_options()
-        (rows, cols), indices = local_preview_indices(
-            self.current_index, len(self.image_paths), options.rows, options.cols,
-        )
+        self.lbl_flat_field_status.setVisible(self.cmb_flat_field.currentData() != "off")
         try:
+            options = self._mosaic_options()
+            field = None
+            if options.flat_field:
+                field = self._preview_flat_field(options, reset_view)
+                if field is None:
+                    return
+                self.btn_export_flat_field.setEnabled(True)
+            (rows, cols), indices = local_preview_indices(
+                self.current_index, len(self.image_paths), options.rows, options.cols,
+            )
             entries = [self._preview_tile(index) for index in indices]
             images, scales, source_shapes = zip(*entries)
             if len(set(source_shapes)) > 1:
                 raise ValueError("组内图像尺寸或通道数不一致。")
-            preview = render_mosaic(images, replace(options, rows=rows, cols=cols), overlap_scale=scales[0])
+            preview = render_mosaic(
+                images, replace(options, rows=rows, cols=cols), overlap_scale=scales[0],
+                flat_field=field, source_shape=source_shapes[0][:2],
+            )
         except ValueError as error:
             self.interactive_image.set_image(None, reset_view=True)
             self.interactive_image.setText(f"预览失败：{error}")
+            if self.cmb_flat_field.currentData() != "off":
+                self.lbl_flat_field_status.setText(str(error))
             return
+        if field is not None:
+            name = f"{len(self._flat_field_references)} 张空白场图" if options.flat_field_reference else "自动估计"
+            self.lbl_flat_field_status.setText(f"已应用平场校正（{name}）")
         self.interactive_image.set_image(preview, reset_view=reset_view)
 
     def on_batch_stitch_async(self):
@@ -391,7 +554,11 @@ class StitchingPage(QWidget):
         if not self.image_paths:
             show_info(self, "请先选择图像")
             return
-        options = self._mosaic_options()
+        try:
+            options = self._mosaic_options()
+        except ValueError as error:
+            show_info(self, str(error))
+            return
         paths = tuple(self.image_paths)
         groups = len(paths) // (options.rows * options.cols)
         if not groups:

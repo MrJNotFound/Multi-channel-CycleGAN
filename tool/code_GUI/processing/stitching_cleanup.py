@@ -1,12 +1,11 @@
-"""Correct tile brightness, blend overlaps, and fill gaps in a mosaic."""
+"""Blend overlaps and fill gaps in a mosaic."""
 
 from itertools import product
 from math import ceil
 
 import cv2
 import numpy as np
-from scipy import ndimage, sparse
-from scipy.sparse.linalg import lsqr
+from scipy import ndimage
 
 
 _BLOCK = 768
@@ -16,49 +15,6 @@ _GAP_HALO = 64
 def _blocks(height, width):
     for y, x in product(range(0, height, _BLOCK), range(0, width, _BLOCK)):
         yield y, min(y + _BLOCK, height), x, min(x + _BLOCK, width)
-
-
-def _overlap_offsets(tiles, masks, rows, cols, overlap_w, overlap_h):
-    """Fit additive corrections from corresponding pixels in adjacent tiles."""
-    height, width, channels = tiles[0].shape
-    color_channels = min(3, channels)
-    pairs, differences = [], []
-    for row, col in product(range(rows), range(cols)):
-        index = row * cols + col
-        neighbors = []
-        if col + 1 < cols and overlap_w:
-            neighbors.append((index + 1, (0, width - overlap_w), (height, overlap_w)))
-        if row + 1 < rows and overlap_h:
-            neighbors.append((index + cols, (height - overlap_h, 0), (overlap_h, width)))
-        for other, (y, x), (h, w) in neighbors:
-            dy, dx = ceil(h / 96), ceil(w / 96)
-            first = np.s_[y:y + h:dy, x:x + w:dx]
-            second = np.s_[:h:dy, :w:dx]
-            valid = np.ones_like(tiles[other][second][..., 0], dtype=bool)
-            if masks[index] is not None:
-                valid &= masks[index][first] != 0
-            if masks[other] is not None:
-                valid &= masks[other][second] != 0
-            if np.count_nonzero(valid) < 8:
-                continue
-            left = tiles[index][first][valid, :color_channels].astype(np.float64)
-            right = tiles[other][second][valid, :color_channels]
-            difference = left - right
-            difference = difference[np.isfinite(difference).all(axis=1)]
-            if len(difference) >= 8:
-                pairs.append((index, other))
-                differences.append(np.median(difference, axis=0))
-
-    offsets = np.zeros((len(tiles), channels))
-    if pairs:
-        # A small damping term keeps the original overall brightness and limits drift.
-        matrix = sparse.csr_matrix(
-            (np.tile([-1.0, 1.0], len(pairs)), (np.repeat(np.arange(len(pairs)), 2), np.ravel(pairs))),
-            shape=(len(pairs), len(tiles)),
-        )
-        for channel, values in enumerate(np.asarray(differences).T):
-            offsets[:, channel] = lsqr(matrix, values, damp=0.1)[0]
-    return offsets
 
 
 def _feather(size, overlap, index, count):
@@ -168,16 +124,15 @@ def stitch_with_cleanup(
     result = np.zeros((out_h, out_w, channels), dtype=first.dtype)
     coverage = np.zeros((out_h, out_w), dtype=bool) if fill_gaps and any(m is not None for m in masks) else None
     if blend_overlaps:
-        offsets = _overlap_offsets(tiles, masks, rows, cols, overlap_w, overlap_h)
-        offsets = offsets.astype(np.float32 if first.dtype.itemsize <= 2 else np.float64)
+        blend_dtype = np.float32 if first.dtype.itemsize <= 2 else np.float64
         weights_y = [_feather(height, overlap_h, row, rows) for row in range(rows)]
         weights_x = [_feather(width, overlap_w, col, cols) for col in range(cols)]
 
     for y0, y1, x0, x1 in _blocks(out_h, out_w):
         block = result[y0:y1, x0:x1]
         if blend_overlaps:
-            total = np.zeros(block.shape, dtype=offsets.dtype)
-            weight = np.zeros(block.shape[:2], dtype=offsets.dtype)
+            total = np.zeros(block.shape, dtype=blend_dtype)
+            weight = np.zeros(block.shape[:2], dtype=blend_dtype)
         else:
             covered = np.zeros(block.shape[:2], dtype=bool)
 
@@ -196,10 +151,8 @@ def stitch_with_cleanup(
                 feather = weights_y[row][src[0], None] * weights_x[col][src[1]]
                 if valid is not None:
                     feather *= valid
-                adjusted = pixels + offsets[index]
-                if valid is not None:
-                    adjusted[~valid] = 0
-                total[dst] += adjusted * feather[..., None]
+                    pixels = np.where(valid[..., None], pixels, 0)
+                total[dst] += pixels.astype(blend_dtype, copy=False) * feather[..., None]
                 weight[dst] += feather
             else:
                 use = ~covered[dst] | np.any(pixels >= black_threshold, axis=2)

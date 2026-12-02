@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 
@@ -32,7 +33,15 @@ def write_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + '.tmp')
     temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
-    temporary.replace(path)
+    # A Windows reader may briefly hold the old file open while refreshing a monitor.
+    for attempt in range(6):
+        try:
+            temporary.replace(path)
+            return
+        except PermissionError as exc:
+            if getattr(exc, 'winerror', None) not in {5, 32, 33} or attempt == 5:
+                raise
+            time.sleep(0.03)
 
 
 def fingerprint(value):
@@ -158,16 +167,19 @@ def final_epoch_for(values):
 
 def verify_completion(values, checkpoint_dir):
     final_epoch = final_epoch_for(values)
-    state_path = checkpoint_dir / f'{final_epoch}_training_state.pth'
     if values.get('weights_only'):
         verify_weight_checkpoint(checkpoint_dir, str(final_epoch))
-    elif not state_path.is_file():
-        raise RuntimeError(f'Missing final training state: {state_path}')
-    if values.get('complete_epoch_state'):
+    else:
         import torch
-        state = torch.load(state_path, map_location='cpu', weights_only=True)
-        if state['next_epoch'] != final_epoch + 1:
+        state_path = checkpoint_dir / 'latest_training_state.pth'
+        if not state_path.is_file():
+            legacy_path = checkpoint_dir / f'{final_epoch}_training_state.pth'
+            if not legacy_path.is_file():
+                raise RuntimeError(f'Missing final training state: {state_path}')
+            state_path = legacy_path
+        if torch.load(state_path, map_location='cpu', weights_only=True, mmap=True)['next_epoch'] != final_epoch + 1:
             raise RuntimeError(f'Unexpected final epoch in {state_path}')
+    if values.get('complete_epoch_state'):
         for name in ('G_A', 'G_B', 'D_A', 'D_B'):
             if not (checkpoint_dir / f'{final_epoch}_net_{name}.pth').is_file():
                 raise RuntimeError(f'Missing final network {name} in {checkpoint_dir}')
@@ -217,12 +229,14 @@ def run_jobs(jobs, output, dataset, python, resume=False, on_job_complete=None):
     """Stop on failure; completed jobs never run again in this output directory."""
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
-    with queue_lock(output):
+    with queue_lock(output), tempfile.TemporaryDirectory(dir=output, prefix='.queue-control-') as control_dir:
+        control = Path(control_dir).resolve()
         state_path = output / 'queue_state.json'
         state = json.loads(state_path.read_text(encoding='utf-8')) if state_path.exists() else initial_state(jobs, dataset)
         if state['fingerprint'] != fingerprint(jobs) or state['dataset'] != dataset:
             raise ValueError('Queue/data changed. Use a new output directory for a different experiment.')
         state['pid'] = os.getpid()
+        state['control_directory'] = control.name
         state['status'] = 'running'
         write_json(output / 'queue_config.json', jobs)
         write_json(state_path, state)
@@ -235,10 +249,11 @@ def run_jobs(jobs, output, dataset, python, resume=False, on_job_complete=None):
                 continue
             values = dict(job['values'])
             checkpoint_dir = Path(values['checkpoints_dir']) / values['name']
-            if values.get('pause_file') and Path(values['pause_file']).exists():
-                state.update(status='paused', current=job['id'], updated=timestamp())
+            stop_now = (control / 'STOP').is_file()
+            if stop_now or (control / 'PAUSE').is_file() or (values.get('pause_file') and Path(values['pause_file']).exists()):
+                state.update(status='interrupted' if stop_now else 'paused', current=job['id'], updated=timestamp())
                 write_json(state_path, state)
-                print('Queue paused; remove the pause file and use --resume.', flush=True)
+                print('Queue stopped before the next experiment.', flush=True)
                 return
             if item['attempts']:
                 if not resume:
@@ -270,8 +285,6 @@ def run_jobs(jobs, output, dataset, python, resume=False, on_job_complete=None):
                         for name, weights in recovered['networks'].items():
                             destination = checkpoint_dir / f'{final_epoch_for(values)}_net_{name}.pth'
                             torch.save(weights, destination)
-                        recovered.pop('networks')
-                        torch.save(recovered, checkpoint_dir / f'{final_epoch_for(values)}_training_state.pth')
                         verify_completion(values, checkpoint_dir)
                         item.update(status='completed', finished=timestamp(), recovered_final_save=True)
                         write_json(state_path, state)
@@ -293,11 +306,12 @@ def run_jobs(jobs, output, dataset, python, resume=False, on_job_complete=None):
             write_json(state_path, state)
             print(f"Starting {job['id']}: {job['label']}", flush=True)
             env = {**os.environ, 'PYTHONUNBUFFERED': '1', 'PYTHONIOENCODING': 'utf-8'}
+            env['MLCGAN_QUEUE_CONTROL_DIR'] = str(control)
             if values.get('deterministic'):
                 env.update(CUBLAS_WORKSPACE_CONFIG=':4096:8', PYTHONHASHSEED=str(values['seed']))
             process = None
             finished = False
-            paused = False
+            stop_status = None
             last_update = 0.0
             try:
                 with log_path.open('a', encoding='utf-8') as log:
@@ -315,8 +329,8 @@ def run_jobs(jobs, output, dataset, python, resume=False, on_job_complete=None):
                             kind = event.get('type')
                             if kind == 'run_finished':
                                 finished = True
-                            if kind == 'run_paused':
-                                paused = True
+                            if kind in {'run_paused', 'run_interrupted'}:
+                                stop_status = 'paused' if kind == 'run_paused' else 'interrupted'
                             if kind in {'progress', 'epoch_end', 'metrics', 'checkpoint'}:
                                 item['progress'] = {**item.get('progress', {}), **event}
                             now = time.monotonic()
@@ -327,9 +341,9 @@ def run_jobs(jobs, output, dataset, python, resume=False, on_job_complete=None):
                             if kind == 'epoch_end':
                                 print(f"{job['id']} epoch {event['epoch']}/{event['final_epoch']} ({event['duration_seconds']:.0f}s)", flush=True)
                     code = process.wait()
-                    if code == 0 and paused:
-                        item.update(status='paused', finished=timestamp(), returncode=code)
-                        state.update(status='paused', updated=timestamp())
+                    if code == 0 and stop_status:
+                        item.update(status=stop_status, finished=timestamp(), returncode=code)
+                        state.update(status=stop_status, updated=timestamp())
                         write_json(state_path, state)
                         return
                     if code != 0 or not finished:

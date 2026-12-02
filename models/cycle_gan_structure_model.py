@@ -3,12 +3,13 @@ import itertools
 import math
 from util.image_pool import ImagePool
 from models.base_model import BaseModel
+from models.tissue_supervision import TissueLossMixin
 from models import networks
 from models.registry import generator_names
 import torch.nn.functional as F
 
 
-class SPIFModel(BaseModel):
+class SPIFModel(TissueLossMixin, BaseModel):
     """
     SPIF (Structure-Preserving Image Fusion) model based on CycleGAN.
 
@@ -119,6 +120,7 @@ class SPIFModel(BaseModel):
             "sp_int_A", "sp_int_B", "sp_grad_weight", "sp_int_weight",
             "content",
         ]
+        self.init_tissue_loss()
         # specify the images you want to save/display. The training/test scripts will call <BaseModel.get_current_visuals>
         visual_names_A = ["real_A", "fake_B", "rec_A"]
         visual_names_B = ["real_B", "fake_A", "rec_B"]
@@ -277,6 +279,7 @@ class SPIFModel(BaseModel):
         self.real_A = input["A" if AtoB else "B"].to(self.device)
         self.real_B = input["B" if AtoB else "A"].to(self.device)
         self.image_paths = input["A_paths" if AtoB else "B_paths"]
+        self.set_tissue_labels(input)
 
     def forward(self):
         """Run forward pass; called by both functions <optimize_parameters> and <test>."""
@@ -355,7 +358,7 @@ class SPIFModel(BaseModel):
         # combined loss and calculate gradients
         self.loss_G = self.loss_G_A + self.loss_G_B + self.loss_cycle_A + self.loss_cycle_B + self.loss_idt_A + self.loss_idt_B + self.loss_content
         # print('self.loss_idt_A -----> ',self.loss_idt_A, 'self.loss_idt_B -----> ',self.loss_idt_B, 'content_loss_value -----> ',content_loss_value)
-        self.loss_G.backward()
+        self.backward_generator_loss()
 
     def content_loss(self):
         """Return independently scheduled fine-gradient and coarse-intensity terms.

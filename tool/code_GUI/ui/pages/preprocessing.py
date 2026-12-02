@@ -1,3 +1,5 @@
+from collections import OrderedDict
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
@@ -8,10 +10,19 @@ from PyQt6.QtWidgets import (
     QProgressBar, QDoubleSpinBox, QFormLayout,
 )
 
-from ...processing.images import fit_preview, read_image
+from ...processing.images import read_preview_image
 from ...processing.preprocessing import PreprocessingOptions, export_images, process_image
 from ..tasks import TaskThread, stop_tasks
 from ..widgets import InteractiveImageLabel, show_info
+
+
+@dataclass(frozen=True)
+class _PreviewRequest:
+    path: str
+    index: int
+    reset_view: bool
+    source_revision: int
+    options: PreprocessingOptions | None
 
 
 class PreprocessingPage(QWidget):
@@ -20,6 +31,9 @@ class PreprocessingPage(QWidget):
         self.image_list: list[str] = []
         self.current_index: int = -1
         self.result_cache: dict = {}
+        self._source_previews = OrderedDict()
+        self._source_revision = 0
+        self._displayed_index = -1
         self.show_original = False
         self.batch_worker: TaskThread | None = None
         self._preview_request = None
@@ -94,33 +108,6 @@ class PreprocessingPage(QWidget):
         clahe_group.setLayout(cg_layout)
         ctrl.addWidget(clahe_group)
 
-        # 频域滤波
-        freq_group = QGroupBox("频域带阻滤波")
-        fg_layout = QVBoxLayout()
-        self.chk_freq = QCheckBox("启用滤波")
-        self.chk_freq.stateChanged.connect(self._on_param_changed)  # type: ignore
-        fg_layout.addWidget(self.chk_freq)
-
-        self.sld_angle = QSpinBox()
-        self.sld_angle.setRange(-180, 180)
-        self.sld_angle.setValue(0)
-        self.lbl_angle = QLabel("角度: 0°")
-        self.sld_angle.valueChanged.connect(lambda v: self._on_slider_label(self.lbl_angle, f"角度: {v}°"))  # type: ignore
-        self.sld_angle.valueChanged.connect(self._on_param_changed)  # type: ignore
-        fg_layout.addWidget(self.lbl_angle)
-        fg_layout.addWidget(self.sld_angle)
-
-        self.sld_band = QSpinBox()
-        self.sld_band.setRange(1, 90)
-        self.sld_band.setValue(20)
-        self.lbl_band = QLabel("带宽: 20")
-        self.sld_band.valueChanged.connect(lambda v: self._on_slider_label(self.lbl_band, f"带宽: {v}"))  # type: ignore
-        self.sld_band.valueChanged.connect(self._on_param_changed)  # type: ignore
-        fg_layout.addWidget(self.lbl_band)
-        fg_layout.addWidget(self.sld_band)
-        freq_group.setLayout(fg_layout)
-        ctrl.addWidget(freq_group)
-
         self.toolmark_group = QGroupBox("方向性 Median 残差滤除")
         self.toolmark_group.setCheckable(True)
         self.toolmark_group.setChecked(False)
@@ -181,6 +168,7 @@ class PreprocessingPage(QWidget):
         switch_layout = QHBoxLayout()
         switch_layout.setContentsMargins(0, 5, 0, 5)
         self.btn_original = QPushButton("原图")
+        self.btn_original.setToolTip("显示处理前的缩略图")
         self.btn_original.setCheckable(True)
         self.btn_original.setChecked(False)  # 默认未按下
         self.btn_original.clicked.connect(self._toggle_original)  # type: ignore
@@ -262,34 +250,31 @@ class PreprocessingPage(QWidget):
                 orientation_deg=self.sp_toolmark_angle.value(),
                 directional_kernel=self.sp_toolmark_kernel.value(),
             )
-        frequency = (self.sld_angle.value(), self.sld_band.value()) if self.chk_freq.isChecked() else None
         return PreprocessingOptions(
-            self.sld_clip.value(),
-            (self.sp_tile_x.value(), self.sp_tile_y.value()),
-            frequency,
-            toolmarks,
+            clip=self.sld_clip.value(),
+            tile=(self.sp_tile_x.value(), self.sp_tile_y.value()),
+            toolmarks=toolmarks,
         )
 
     @staticmethod
-    def _render_preview(path, options, _progress, check_interrupted):
-        image = read_image(path)
-        if image is None:
+    def _render_preview(request, cached_source, _progress, check_interrupted):
+        source = cached_source if cached_source is not None else read_preview_image(request.path)
+        if source is None:
             raise ValueError("无法读取图像")
-        scale = None
-        if options.toolmarks is not None:
-            height, width = image.shape[:2]
-            image = fit_preview(image, max_size=1024)
-            scale = (image.shape[0] / height, image.shape[1] / width)
         check_interrupted()
-        return process_image(image, options, preview_scale=scale)
+        image, scale = source
+        if request.options is None:
+            return source, image, None
+        result, report = process_image(image, request.options, preview_scale=scale)
+        return source, result, report
 
     def _start_preview(self):
         if self._preview_request is None or self._preview_worker is not None:
             return
-        path, _, _, options = self._preview_request
-        worker = TaskThread(partial(self._render_preview, path, options), self)
-        self._preview_worker = worker
         request = self._preview_request
+        source = self._get_source_preview(request.path)
+        worker = TaskThread(partial(self._render_preview, request, source), self)
+        self._preview_worker = worker
         worker.finished.connect(lambda: self._finish_preview(request))
         worker.start()
 
@@ -297,9 +282,14 @@ class PreprocessingPage(QWidget):
         worker = self._preview_worker
         self._preview_worker = None
         worker.deleteLater()
+        if worker.result is not None and request.source_revision == self._source_revision:
+            self._source_previews[request.path] = worker.result[0]
+            self._source_previews.move_to_end(request.path)
+            if len(self._source_previews) > 6:
+                self._source_previews.popitem(last=False)
         if self._preview_request != request:
-            if self._preview_request is not None:
-                self._preview_timer.start(0)
+            if self._preview_request is not None and not self._preview_timer.isActive():
+                self._start_preview()
             return
         self._preview_request = None
         if worker.cancelled:
@@ -309,12 +299,27 @@ class PreprocessingPage(QWidget):
             self.interactive_image.setText(f"预览失败：{worker.error}")
             self.lbl_current_view.setText("预览失败")
             return
-        _, index, reset_view, _ = request
-        result, report = worker.result
+        _, result, report = worker.result
+        if request.options is None:
+            self._show_preview(result, request.index, request.reset_view, original=True)
+            return
         if len(self.result_cache) >= 5:
             self.result_cache.pop(next(iter(self.result_cache)))
-        self.result_cache[index] = result
-        self.interactive_image.set_image(result, reset_view=reset_view)
+        self.result_cache[request.index] = result
+        self._show_preview(result, request.index, request.reset_view, report=report)
+
+    def _get_source_preview(self, path):
+        source = self._source_previews.get(path)
+        if source is not None:
+            self._source_previews.move_to_end(path)
+        return source
+
+    def _show_preview(self, image, index, reset_view, *, original=False, report=None):
+        self.interactive_image.set_image(image, reset_view=reset_view or self._displayed_index != index)
+        self._displayed_index = index
+        if original:
+            self.lbl_current_view.setText("当前显示: 原图")
+            return
         if report is None:
             self.lbl_current_view.setText("当前显示: 处理结果")
         elif report.applied:
@@ -333,7 +338,8 @@ class PreprocessingPage(QWidget):
 
     def _on_param_changed(self, *_args):
         self.result_cache.clear()
-        self.update_preview()
+        if not self.show_original:
+            self.update_preview(debounce=True)
 
     def _on_image_selected(self, row: int):
         if row == -1 or row >= len(self.image_list):
@@ -359,7 +365,7 @@ class PreprocessingPage(QWidget):
         if not paths:
             return
         self.image_list.clear()
-        self.result_cache.clear()
+        self._clear_preview_cache()
         self.list_widget.clear()
         for path in paths:
             self.image_list.append(path)
@@ -374,10 +380,8 @@ class PreprocessingPage(QWidget):
         show_info(self, f"成功载入 {valid_count} 张图像")
 
     def on_clear_list(self):
-        for key in list(self.result_cache.keys()):
-            del self.result_cache[key]
         self.image_list.clear()
-        self.result_cache.clear()
+        self._clear_preview_cache()
         self.list_widget.clear()
         self.current_index = -1
         self.show_original = False
@@ -386,24 +390,36 @@ class PreprocessingPage(QWidget):
         self.update_preview()
         self.lbl_image_info.setText("未选择图像")
 
-    def update_preview(self, reset_view: bool = False):
+    def _clear_preview_cache(self):
+        self._source_revision += 1
+        self._source_previews.clear()
+        self.result_cache.clear()
+        self._displayed_index = -1
+
+    def update_preview(self, reset_view: bool = False, *, debounce=False):
         self._preview_request = None
         self._preview_timer.stop()
         index = self.current_index
         if not 0 <= index < len(self.image_list):
             self.interactive_image.set_image(None, reset_view=True)
+            self._displayed_index = -1
             return
         path = self.image_list[index]
         if self.show_original:
-            self.interactive_image.set_image(read_image(path), reset_view=reset_view)
+            cached = self._get_source_preview(path)
+            if cached is not None:
+                self._show_preview(cached[0], index, reset_view, original=True)
+                return
+        elif index in self.result_cache:
+            self._show_preview(self.result_cache[index], index, reset_view)
             return
-        if index in self.result_cache:
-            self.lbl_current_view.setText("当前显示: 处理结果")
-            self.interactive_image.set_image(self.result_cache[index], reset_view=reset_view)
-            return
-        self._preview_request = (path, index, reset_view, self._processing_options())
+        options = None if self.show_original else self._processing_options()
+        self._preview_request = _PreviewRequest(path, index, reset_view, self._source_revision, options)
         self.lbl_current_view.setText("正在计算预览…")
-        self._preview_timer.start(150)
+        if debounce:
+            self._preview_timer.start(45)
+        else:
+            self._start_preview()
 
     def on_save_single(self):
         if self.batch_worker is not None:
@@ -446,10 +462,10 @@ class PreprocessingPage(QWidget):
         worker = TaskThread(work, self)
         self.batch_worker = worker
         worker.progress.connect(self.progress_bar.setValue)
-        worker.finished.connect(lambda: self._on_save_finished(single_file))
+        worker.finished.connect(lambda: self._on_save_finished(single_file, destination))
         worker.start()
 
-    def _on_save_finished(self, single_file):
+    def _on_save_finished(self, single_file, destination):
         worker = self.batch_worker
         self.batch_worker = None
         worker.deleteLater()
@@ -465,6 +481,9 @@ class PreprocessingPage(QWidget):
             return
         saved, errors = worker.result
         if single_file:
+            if saved and any(Path(path) == Path(destination) for path in self.image_list):
+                self._clear_preview_cache()
+                self.update_preview()
             show_info(self, "当前图像已保存" if saved else f"保存失败：{errors[0]}")
         elif errors:
             show_info(self, f"批量保存完成。成功 {saved} 张，失败 {len(errors)} 张。\n" + "\n".join(errors))

@@ -5,6 +5,7 @@ Only registered compositions are accepted. RGB channels are not input modalities
 """
 
 from dataclasses import dataclass, field
+import math
 from typing import Any, Mapping
 
 
@@ -63,6 +64,7 @@ _SPECS = (
     _spec("pix2pix", "single", "none", "base", "colorization", adapter="colorization", input_nc=1, output_nc=2),
 )
 MODEL_SPECS = {spec.key: spec for spec in _SPECS}
+FUSION_BACKBONES = ("resnet_9blocks", "resnet_6blocks")
 
 # Runtime implementations, not command-line aliases.
 IMPLEMENTATIONS = {
@@ -91,7 +93,7 @@ def generator_names(name, values):
     version = values.get("spif_version", "v2")
     if version not in {"v1", "v2"}:
         raise ValueError("SPIF 版本仅支持 v1 / v2。")
-    if backbone not in {"resnet_6blocks", "resnet_9blocks"}:
+    if backbone not in FUSION_BACKBONES:
         raise ValueError("SPIF Fusion 需要 ResNet 6/9 blocks。")
     blocks = backbone.removeprefix("resnet_")
     return f"spif_{version}_{blocks}", f"spif_dual_{version}_{blocks}"
@@ -104,7 +106,14 @@ def composition_candidates(filters=None, names=None):
             and all(getattr(spec, key) == value for key, value in filters.items())]
 
 
-def composition_errors(name, values):
+def semantic_weight(values, side):
+    try:
+        return float(values.get("lambda_sem_" + side, 0))
+    except (TypeError, ValueError):
+        return math.nan
+
+
+def composition_errors(name, values, *, require_teachers=True):
     """Validate the current composition contract in both CLI and GUI."""
     spec = MODEL_SPECS.get(name)
     if not spec:
@@ -123,12 +132,32 @@ def composition_errors(name, values):
     if spec.modalities == "single" and nc not in {1, 3}:
         errors.append("单类输入使用 input_nc=1（灰度）或 3（RGB）；双类输入请切换类别选择。")
     dataset = values.get("dataset_mode")
+    if dataset == "labeled_unaligned" and (spec.architecture != "cycle_gan" or spec.modalities != "single"):
+        errors.append("标签输入仅支持单模态 CycleGAN。")
+    if dataset == "labeled_unaligned" and require_teachers and not any(semantic_weight(values, side) > 0 for side in ("A", "B")):
+        errors.append("标签输入需要至少一个方向的语义权重大于 0。")
+    for source, target in [('A', 'B'), ('B', 'A')]:
+        flag = 'lambda_sem_' + source
+        weight = semantic_weight(values, source)
+        if not math.isfinite(weight) or weight < 0:
+            errors.append(f'{flag} 必须为有限非负数。')
+        elif weight > 0:
+            try:
+                if int(values.get('semantic_downsample', 1)) < 1:
+                    raise ValueError
+            except (TypeError, ValueError):
+                errors.append('semantic_downsample 必须为正整数。')
+            if (dataset not in ('unaligned', 'labeled_unaligned') or spec.architecture != 'cycle_gan' or spec.modalities != 'single'
+                    or values.get('direction', 'AtoB') != 'AtoB' or str(values.get('output_nc', 3)) != '3'):
+                errors.append('骨组织教师需要无配对单模态 CycleGAN，A 为端面，B 为 RGB H&E，direction=AtoB。')
+            if require_teachers and not values.get('teacher_' + target):
+                errors.append(f'{flag} 已启用，请指定 teacher_{target}。')
     if dataset == "dual_channel" and spec.modalities != "dual":
         errors.append("双类数据模块不能与单类模型组合。")
     if spec.modalities == "dual" and dataset not in {None, "dual_channel", "single"}:
         errors.append("双类组合需要 dual_channel 数据模块（推理也可用 single 双目录格式）。")
     if spec.fusion == "fusion":
-        if values.get("netG", "resnet_9blocks") not in {"resnet_9blocks", "resnet_6blocks"}:
+        if values.get("netG", "resnet_9blocks") not in FUSION_BACKBONES:
             errors.append("Fusion 目前只支持 ResNet 6/9 blocks；U-Net 不会执行双分支融合。")
         if values.get("spif_version", "v2") not in {"v1", "v2"}:
             errors.append("SPIF 版本请选择 v1（通道）或 v2（通道—空间）。")

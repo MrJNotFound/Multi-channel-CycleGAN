@@ -243,7 +243,7 @@ class LauncherTests(unittest.TestCase):
             (root / "trainA").mkdir()
             (root / "trainB").mkdir()
             values = default_values("train", "cycle_gan_single_none_base", "unaligned")
-            values.update({"dataroot": str(root), "name": "experiment"})
+            values.update(dataroot=str(root), name="experiment")
 
             report = validate_configuration(
                 "train", "cycle_gan_single_none_base", "unaligned", "fresh", values

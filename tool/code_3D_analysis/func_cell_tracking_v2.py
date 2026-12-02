@@ -188,6 +188,35 @@ def build_detection_to_track(tracks):
     return mapping
 
 
+def confirmed_label_volume(label_planes, confirmed_tracks, *, first_z=0):
+    """Render accepted masks and bounded history gaps as in the original napari demo."""
+    dtype = np.uint16 if all(t.id < 65535 for t in confirmed_tracks) else np.uint32
+    volume = np.zeros((len(label_planes), *label_planes[0].shape), dtype=dtype)
+    for track in confirmed_tracks:
+        instance = track.id + 1
+        masks = {}
+        for z, original_id in sorted(track.matched_labels.items()):
+            mask = label_planes[z - first_z] == original_id
+            if mask.sum() > 10:
+                masks[z] = mask
+                volume[z - first_z][mask] = instance
+        for z, _, _, _, status in track.history:
+            if status != 'interpolated':
+                continue
+            before = max((k for k in masks if k < z), default=None)
+            after = min((k for k in masks if k > z), default=None)
+            if before is None or after is None:
+                continue
+            left, right = masks[before], masks[after]
+            delta = np.argwhere(left).mean(axis=0) - np.argwhere(right).mean(axis=0)
+            aligned = np.roll(right, np.rint(delta).astype(int), axis=(0, 1))
+            w = (z - before) / (after - before)
+            blend = (1 - w) * left + w * aligned
+            plane = volume[z - first_z]
+            plane[(blend > 0.45) & (plane == 0)] = instance
+    return volume
+
+
 def track_glomeruli(label_image_paths, max_missing=3, confirm_thresh=3, cost_gate=20.0,
                     pos_gate=0.45, split_area_ratio=0.5, split_min_area=400.0,
                     min_interp_area=25.0, *, merge_area_ratio=2.0,

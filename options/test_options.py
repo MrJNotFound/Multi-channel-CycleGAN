@@ -1,4 +1,5 @@
 from .base_options import BaseOptions
+from .slide_options import add_slide_options
 
 
 class TestOptions(BaseOptions):
@@ -25,6 +26,7 @@ class TestOptions(BaseOptions):
                             help='suffix appended to generated output filenames')
         parser.add_argument('--png_compress_level', type=int, choices=range(10), default=6,
                             help='lossless PNG compression level; lower is faster')
+        add_slide_options(parser)
         # rewrite devalue values
         parser.set_defaults(model='test')
         # To avoid cropping, the load_size should be the same as crop_size

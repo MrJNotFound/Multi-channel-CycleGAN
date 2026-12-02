@@ -16,7 +16,7 @@ import numpy as np
 import napari
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from func_cell_tracking_v2 import track_glomeruli, build_detection_to_track
+from func_cell_tracking_v2 import track_glomeruli, confirmed_label_volume
 
 np.random.seed(42)
 
@@ -201,75 +201,7 @@ confirmed_tracks, fp_tracks, events = track_glomeruli(
     paths, max_missing=3, confirm_thresh=3, pos_gate=0.45)
 print(f"Tracker: {len(confirmed_tracks)} confirmed tracks, {len(fp_tracks)} FP filtered")
 
-# Build per-slice detection→track mapping
-detection_to_track = build_detection_to_track(confirmed_tracks)
-
-# ---- Build tracked volume: matched masks + shape-interpolated gaps ----
-tracked_volume = np.zeros_like(tracker_labels)
-
-for t in confirmed_tracks:
-    # Collect matched z-slices and their masks for this track
-    matched_z = []
-    matched_masks = {}   # z -> binary mask
-    for z in range(N_SLICES):
-        dmap = detection_to_track.get(z, {})
-        for lid, tt in dmap.items():
-            if tt.id == t.id:
-                mask = (tracker_labels[z] == lid)
-                if mask.sum() > 10:
-                    matched_z.append(z)
-                    matched_masks[z] = mask
-                break  # first match per slice
-
-    if not matched_z:
-        continue
-
-    matched_z = sorted(matched_z)
-
-    # Fill matched slices
-    for z in matched_z:
-        tracked_volume[z][matched_masks[z]] = t.id + 1
-
-    # Fill interpolated gaps with shape morphing
-    for idx_gap in range(len(t.history)):
-        zz, hx, hy, ha, st = t.history[idx_gap]
-        if st != 'interpolated':
-            continue
-        if tracked_volume[zz].max() > 0 and (tracked_volume[zz] == t.id + 1).sum() > 0:
-            # Already filled by a nearby matched mask via tracker_labels remnant
-            continue
-
-        # Find nearest matched slices before and after
-        before = [mz for mz in matched_z if mz < zz]
-        after = [mz for mz in matched_z if mz > zz]
-
-        if before and after:
-            zb, za = before[-1], after[0]
-            mask_b = matched_masks[zb]
-            mask_a = matched_masks[za]
-            w = (zz - zb) / (za - zb)
-
-            # Align centroids: shift mask_a so its centroid matches mask_b
-            cy_b, cx_b = np.argwhere(mask_b).mean(axis=0)
-            cy_a, cx_a = np.argwhere(mask_a).mean(axis=0)
-            dy = int(round(cy_b - cy_a))
-            dx = int(round(cx_b - cx_a))
-            mask_a_shifted = np.roll(mask_a, (dy, dx), axis=(0, 1))
-
-            # Weighted average → threshold
-            blend = (1 - w) * mask_b.astype(float) + w * mask_a_shifted.astype(float)
-            interp_mask = blend > 0.45
-            # Only fill where raw_volume is empty (true gap)
-            gap = interp_mask & (tracked_volume[zz] == 0)
-            tracked_volume[zz][gap] = t.id + 1
-
-        elif before:
-            zb = before[-1]
-            tracked_volume[zz][matched_masks[zb]] = t.id + 1
-
-        elif after:
-            za = after[0]
-            tracked_volume[zz][matched_masks[za]] = t.id + 1
+tracked_volume = confirmed_label_volume(tracker_labels, confirmed_tracks)
 
 print(f"Tracked volume labels: {sorted(np.unique(tracked_volume))}")
 print(f"  1..{len(confirmed_tracks)} = confirmed tracks (FP excluded)")

@@ -28,6 +28,13 @@ def get_option_setter(model_name: str):
 
     def configure(parser, is_train=True):
         parser = model_class.modify_commandline_options(parser, is_train)
+        if is_train and spec.architecture == 'cycle_gan' and spec.modalities == 'single':
+            parser.add_argument('--semantic_downsample', type=int, default=1,
+                                help='downsample generated image and source mask by this factor only for tissue loss')
+            for source, target, domain in [('A', 'B', 'HE'), ('B', 'A', 'block_face')]:
+                parser.add_argument('--lambda_sem_' + source, type=float, default=0.,
+                                    help=f'{source} to {target} tissue loss weight (0 disables)')
+                parser.add_argument('--teacher_' + target, help=f'{domain} DeepLab tissue checkpoint')
         if spec.fusion == "fusion":
             parser.add_argument("--spif_version", choices=("v1", "v2"), default="v2",
                                 help="SPIF v1: channel fusion; v2: channel-spatial fusion")

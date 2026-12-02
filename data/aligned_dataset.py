@@ -11,6 +11,11 @@ class AlignedDataset(BaseDataset):
     During test time, you need to prepare a directory '/path/to/data/test'.
     """
 
+    @staticmethod
+    def modify_commandline_options(parser, is_train):
+        parser.add_argument('--paired_dir', help='directory of side-by-side A/B images')
+        return parser
+
     def __init__(self, opt):
         """Initialize this dataset class.
 
@@ -18,7 +23,7 @@ class AlignedDataset(BaseDataset):
             opt (Option class) -- stores all the experiment flags; needs to be a subclass of BaseOptions
         """
         BaseDataset.__init__(self, opt)
-        self.dir_AB = os.path.join(opt.dataroot, opt.phase)  # get the image directory
+        self.dir_AB = getattr(opt, 'paired_dir', None) or os.path.join(opt.dataroot, opt.phase)
         self.AB_paths = sorted(make_dataset(self.dir_AB, opt.max_dataset_size))  # get image paths
         assert self.opt.load_size >= self.opt.crop_size  # crop_size should be smaller than the size of loaded image
         self.input_nc = self.opt.output_nc if self.opt.direction == "BtoA" else self.opt.input_nc

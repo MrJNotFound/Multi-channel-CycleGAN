@@ -11,7 +11,7 @@ import threading
 import time
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import colorchooser, filedialog, messagebox, ttk
 from typing import Any, Callable
 
 
@@ -29,6 +29,7 @@ from gui.launcher import (  # noqa: E402
     build_command,
     coerce_bool,
     dataset_info,
+    dataset_layout_text,
     default_values,
     discover_datasets,
     discover_models,
@@ -40,12 +41,19 @@ from gui.launcher import (  # noqa: E402
     output_directory,
     quote_command,
     recommended_dataset_for,
+    restore_directory_options,
     validate_configuration,
 )
+from options.dataset_paths import DATA_DIRECTORY_FIELDS
+from options.slide_options import TILE_FIELDS, MASK_FIELDS
 from models.registry import (
     COMPONENT_LABELS, COMPONENT_TITLES, MODEL_SPECS, composition_candidates,
-    composition_errors,
+    composition_errors, semantic_weight,
 )
+
+LABEL_INPUT = "标签输入"
+SEMANTIC_FIELDS = ("lambda_sem_A", "teacher_B", "lambda_sem_B", "teacher_A", "semantic_downsample")
+SPLIT_FIELDS = ("source_split", "target_split")
 
 
 C = {
@@ -164,7 +172,11 @@ class AdvancedDialog(tk.Toplevel):
         search = self.search_var.get().strip().lower()
         counts = {section: 0 for section in SECTION_ORDER}
         for spec in self.owner.specs:
-            text = f"{spec.dest} {option_label(spec.dest)} {spec.help}".lower()
+            if spec.dest in DATA_DIRECTORY_FIELDS:
+                continue
+            if spec.dest in SEMANTIC_FIELDS and self.owner.dataset_var.get() != "labeled_unaligned":
+                continue
+            text = f"{spec.dest} {option_label(spec.dest, self.owner.dataset_var.get())} {spec.help}".lower()
             if search and search not in text:
                 continue
             if self.changed_only_var.get() and self.owner.is_baseline_value(
@@ -225,7 +237,7 @@ class ControlCenter(tk.Tk):
         self.progress_text_var = tk.StringVar(value="0%")
         self.elapsed_var = tk.StringVar(value="00:00:00")
         self.validation_title_var = tk.StringVar(value="尚未完成配置")
-        self.validation_detail_var = tk.StringVar(value="请选择数据路径并填写实验名称。")
+        self.validation_detail_var = tk.StringVar(value="请选择数据集根目录并填写实验名称。")
         self.command_var = tk.StringVar()
         self.help_var = tk.StringVar(value="参数说明会显示在这里。")
 
@@ -387,10 +399,9 @@ class ControlCenter(tk.Tk):
         self.module_title.pack(fill="x")
         self.module_description = tk.Label(info, bg=C["soft"], fg=C["muted"], anchor="w", justify="left", wraplength=560, font=("Microsoft YaHei UI", 9))
         self.module_description.pack(fill="x", pady=(3, 5))
-        self.layout_label = tk.Label(info, bg=C["soft"], fg=C["ink"], anchor="w", justify="left", font=("Cascadia Mono", 8))
+        self.layout_label = ttk.Label(info, justify="left", wraplength=560, style="MutedSurface.TLabel")
         self.layout_label.pack(fill="x")
-
-        self.essential_card = self.card(parent, "3 · 必要配置", "只填写路径与实验身份即可形成可执行配置。")
+        self.essential_card = self.card(parent, "3 · 必要配置")
         self.essential_body = ttk.Frame(self.essential_card, style="Surface.TFrame")
         self.essential_body.pack(fill="x")
 
@@ -524,14 +535,17 @@ class ControlCenter(tk.Tk):
 
     def _refresh_selectors(self) -> None:
         spec = MODEL_SPECS[self.module_var.get()]
-        display_spec = spec
+        labeled = self.dataset_var.get() == "labeled_unaligned"
         filters = {}
         for name, labels in COMPONENT_LABELS.items():
             candidates = composition_candidates(filters, self.model_names)
             choices = list(dict.fromkeys(getattr(candidate, name) for candidate in candidates))
-            self.component_combos[name].configure(values=[labels[value] for value in choices])
-            value = getattr(display_spec, name)
-            self.component_vars[name].set(labels[value])
+            display_choices = [labels[value] for value in choices]
+            if name == "modalities" and spec.architecture == "cycle_gan" and self.task_var.get() == "train":
+                display_choices.append(LABEL_INPUT)
+            self.component_combos[name].configure(values=display_choices)
+            value = getattr(spec, name)
+            self.component_vars[name].set(LABEL_INPUT if name == "modalities" and labeled else labels[value])
             filters[name] = value
             if name == "adapter":
                 if len(choices) > 1:
@@ -543,7 +557,8 @@ class ControlCenter(tk.Tk):
             self.version_frame.grid()
         else:
             self.version_frame.grid_remove()
-        datasets = discover_datasets(self.task_var.get())
+        datasets = (["labeled_unaligned"] if labeled else
+                    [name for name in discover_datasets(self.task_var.get()) if name != "labeled_unaligned"])
         self.dataset_display_map = {self.dataset_display(name): name for name in datasets}
         self.dataset_combo.configure(values=list(self.dataset_display_map))
         self.dataset_display_var.set(self.dataset_display(self.dataset_var.get()))
@@ -556,6 +571,14 @@ class ControlCenter(tk.Tk):
         task = self.task_var.get()
         module = self.module_var.get()
         dataset = self.dataset_var.get()
+        # Older saved single-input training configs enabled the teacher through its weights.
+        if task == "train" and dataset == "unaligned" and preserved and any(
+                semantic_weight(preserved, side) > 0 for side in ("A", "B")):
+            dataset = "labeled_unaligned"
+            self.dataset_var.set(dataset)
+        if task == "inference" and preserved:
+            training_fields = SEMANTIC_FIELDS + ("source_mask_dir", "target_mask_dir", "source_split", "target_split")
+            preserved = {k: v for k, v in preserved.items() if k not in training_fields}
         fresh = default_values(task, module, dataset)
         if reset:
             self.values = fresh
@@ -567,6 +590,8 @@ class ControlCenter(tk.Tk):
             self.values = fresh
         self.values["source_model"] = module
         self.values["dataset_mode"] = dataset
+        for key in DATA_DIRECTORY_FIELDS:
+            self.values.pop(key, None)
         self.sync_initialization_values()
         self.parser, self.specs = option_specs(task, module, dataset, self.values)
         self.spec_by_dest = {spec.dest: spec for spec in self.specs}
@@ -632,18 +657,23 @@ class ControlCenter(tk.Tk):
             self._refresh_selectors()
             return
         filters = {}
+        labeled = (self.task_var.get() == "train"
+                   and self.component_vars["architecture"].get() == COMPONENT_LABELS["architecture"]["cycle_gan"]
+                   and self.component_vars["modalities"].get() == LABEL_INPUT)
         for name, labels in COMPONENT_LABELS.items():
             available = composition_candidates(filters, self.model_names)
             current = next((key for key, label in labels.items() if label == self.component_vars[name].get()), None)
+            if name == "modalities" and labeled:
+                current = "single"
             choices = list(dict.fromkeys(getattr(spec, name) for spec in available))
             filters[name] = current if current in choices else choices[0]
         selected = composition_candidates(filters, self.model_names)[0].key
-        if selected != self.module_var.get():
-            self._select_module(selected)
+        if selected != self.module_var.get() or labeled != (self.dataset_var.get() == "labeled_unaligned"):
+            self._select_module(selected, labeled)
         else:
             self._refresh_selectors()
 
-    def _select_module(self, selected: str) -> None:
+    def _select_module(self, selected: str, labeled: bool = False) -> None:
         self.capture_fields()
         keep_names = {
             "dataroot",
@@ -657,12 +687,23 @@ class ControlCenter(tk.Tk):
             "batch_size",
             "save_epoch_freq",
         }
+        if labeled and self.dataset_var.get() == "labeled_unaligned":
+            keep_names.update(SEMANTIC_FIELDS + SPLIT_FIELDS)
+            keep_names.update(("preprocess", "load_size", "crop_size", "input_nc", "output_nc"))
+        elif selected == self.module_var.get() and labeled != (self.dataset_var.get() == "labeled_unaligned"):
+            # Toggling supervision on the same generator keeps the user's other settings.
+            disabled = SEMANTIC_FIELDS if labeled else SEMANTIC_FIELDS + ("source_mask_dir", "target_mask_dir")
+            keep_names.update(key for key in self.spec_by_dest if key not in disabled
+                              and not self.is_baseline_value(key, self.values.get(key)))
         keep = {key: value for key, value in self.values.items() if key in keep_names}
+        if self.task_var.get() == "inference":
+            keep.update({k: self.values[k] for k in ("tiled_inference", "use_slide_mask", *TILE_FIELDS, *MASK_FIELDS)
+                         if k in self.values})
         if (MODEL_SPECS[selected].fusion == "fusion"
                 and MODEL_SPECS[self.module_var.get()].fusion == "fusion"):
             keep["spif_version"] = self.values.get("spif_version", "v2")
         self.module_var.set(selected)
-        recommended_dataset = recommended_dataset_for(
+        recommended_dataset = "labeled_unaligned" if labeled else recommended_dataset_for(
             self.task_var.get(), selected
         )
         if recommended_dataset in discover_datasets(self.task_var.get()):
@@ -703,10 +744,14 @@ class ControlCenter(tk.Tk):
         spec = MODEL_SPECS[self.module_var.get()]
         base_losses = {"cycle_gan": "GAN + 循环一致性 + 可选恒等", "cut": "GAN + PatchNCE", "pix2pix": "条件 GAN + L1"}
         note = f"基础损失：{base_losses[spec.architecture]}。额外损失在此基础上叠加。"
+        if self.dataset_var.get() == "labeled_unaligned":
+            note = f"基础损失：{base_losses[spec.architecture]}。标签输入启用分割语义监督，可叠加 SPIF 或 UTOM。"
         self.module_description.configure(text=f"{info.description}\n{note}\n{data.description}")
-        layout = data.layout_train if self.task_var.get() == "train" else data.layout_inference
-        layout_text = "需要的目录：" + ("   ".join(layout) if layout else "直接使用所选路径")
-        self.layout_label.configure(text=layout_text)
+        self.update_layout_hint()
+
+    def update_layout_hint(self):
+        layout = dataset_layout_text(self.task_var.get(), self.dataset_var.get(), self.values)
+        self.layout_label.configure(text="根目录下读取的目录\n" + layout)
 
     def rebuild_parameter_panels(self, capture: bool = True) -> None:
         if capture:
@@ -718,13 +763,33 @@ class ControlCenter(tk.Tk):
                 child.destroy()
 
         essential = list(ESSENTIAL_FIELDS[self.task_var.get()])
+        labeled = self.dataset_var.get() == "labeled_unaligned"
         if self.task_var.get() == "train":
             if self.init_var.get() == "resume":
                 essential.extend(["epoch", "load_iter", "epoch_count"])
             elif self.init_var.get() == "finetune":
                 essential.extend(["pretrained_name", "epoch", "load_iter"])
         self._populate(self.essential_body, essential)
-        self._populate(self.common_body, RECOMMENDED_COMMON[self.task_var.get()])
+        tiled = self.task_var.get() == "inference" and coerce_bool(self.values.get("tiled_inference"))
+        if self.task_var.get() == "inference":
+            self._populate(self.essential_body, ("tiled_inference",))
+            if tiled:
+                ttk.Label(self.essential_body, text="大图采样与拼接", style="Section.TLabel").pack(anchor="w", pady=(8, 2))
+                ttk.Label(self.essential_body, text="倍率 1 保留原尺度。批大小决定每批图块数。",
+                          style="MutedSurface.TLabel").pack(anchor="w")
+                self._populate(self.essential_body, (*TILE_FIELDS, "use_slide_mask"))
+                if coerce_bool(self.values.get("use_slide_mask")):
+                    ttk.Label(self.essential_body, text="单图可选文件。批量按相对路径和主文件名匹配同尺寸掩膜。\n"
+                              "label 保留所有非零类别，bw 保留白色组织。", style="MutedSurface.TLabel").pack(anchor="w")
+                    self._populate(self.essential_body, MASK_FIELDS)
+        if labeled:
+            ttk.Label(self.essential_body, text="分割语义监督", style="Section.TLabel").pack(anchor="w", pady=(10, 4))
+            ttk.Label(self.essential_body, text="前向使用端面标签和 H&E 教师。反向使用 H&E 标签和端面教师。",
+                      style="MutedSurface.TLabel").pack(anchor="w")
+            self._populate(self.essential_body, SEMANTIC_FIELDS)
+            self._populate(self.essential_body, SPLIT_FIELDS)
+        self._populate(self.common_body, (key for key in RECOMMENDED_COMMON[self.task_var.get()]
+                                         if not tiled or key not in ("preprocess", "num_threads")))
 
         featured = [dest for dest in module_info(self.module_var.get()).featured if dest in self.spec_by_dest]
         self.method_toggle.configure(
@@ -750,7 +815,7 @@ class ControlCenter(tk.Tk):
                 spec,
                 self.values.get(dest, spec.default),
                 compact=True,
-                on_change=self.on_field_changed,
+                on_change=self.on_slide_mode_changed if dest in ("tiled_inference", "use_slide_mask") else self.on_field_changed,
             )
             self.field_vars[dest] = variable
 
@@ -768,7 +833,8 @@ class ControlCenter(tk.Tk):
         label_box = ttk.Frame(row, style="Surface.TFrame", width=170 if compact else 210)
         label_box.grid(row=0, column=0, sticky="nw", padx=(0, 10))
         label_box.grid_propagate(False)
-        ttk.Label(label_box, text=option_label(spec.dest), style="Field.TLabel").pack(anchor="w")
+        title = option_label(spec.dest, self.dataset_var.get())
+        ttk.Label(label_box, text=title, style="Field.TLabel").pack(anchor="w")
         ttk.Label(label_box, text=spec.flag, style="Code.TLabel").pack(anchor="w")
 
         if spec.boolean:
@@ -787,12 +853,42 @@ class ControlCenter(tk.Tk):
             holder.grid(row=0, column=1, sticky="ew")
             holder.columnconfigure(0, weight=1)
             if spec.choices:
-                widget = ttk.Combobox(holder, textvariable=variable, values=[str(item) for item in spec.choices], state="readonly")
+                choices = [display_value(item) for item in spec.choices]
+                if spec.default is None and not spec.required and "" not in choices:
+                    choices.insert(0, "")
+                widget = ttk.Combobox(holder, textvariable=variable, values=choices, state="readonly")
             else:
                 widget = ttk.Entry(holder, textvariable=variable)
             widget.grid(row=0, column=0, sticky="ew")
-            if spec.dest in {"dataroot", "checkpoints_dir", "results_dir"}:
+            if spec.dest in ("dataroot", "checkpoints_dir", "results_dir"):
                 ttk.Button(holder, text="浏览", style="Quiet.TButton", command=lambda var=variable: self.choose_directory(var)).grid(row=0, column=1, padx=(6, 0))
+            elif spec.dest == "slide_mask_path":
+                def choose_mask():
+                    path = filedialog.askopenfilename(parent=self, title="选择与输入大图对齐的掩膜",
+                                                      filetypes=[("掩膜", "*.png *.tif *.tiff *.bmp"), ("所有文件", "*.*")])
+                    if path:
+                        variable.set(path)
+                ttk.Button(holder, text="文件", style="Quiet.TButton", command=choose_mask).grid(row=0, column=1)
+                ttk.Button(holder, text="目录", style="Quiet.TButton",
+                           command=lambda: self.choose_directory(variable)).grid(row=0, column=2)
+            elif spec.dest == "background_color":
+                def choose_color():
+                    try:
+                        self.winfo_rgb(variable.get())
+                        initial = variable.get()
+                    except tk.TclError:
+                        initial = "#ffffff"
+                    _, selected = colorchooser.askcolor(initial, parent=self, title="选择背景颜色")
+                    if selected:
+                        variable.set(selected.upper())
+                ttk.Button(holder, text="选色", style="Quiet.TButton", command=choose_color).grid(row=0, column=1)
+            elif spec.dest in {"teacher_A", "teacher_B", "source_split", "target_split"}:
+                pattern = "*.pth" if spec.dest.startswith("teacher_") else "*.json"
+                def choose_file():
+                    path = filedialog.askopenfilename(initialdir=ROOT, filetypes=[(pattern, pattern)])
+                    if path:
+                        variable.set(path)
+                ttk.Button(holder, text="浏览", style="Quiet.TButton", command=choose_file).grid(row=0, column=1, padx=(6, 0))
 
         help_text = spec.help or "由当前模块公开的参数。"
         widget.bind("<Enter>", lambda _event, text=help_text: self.help_var.set(text))
@@ -817,6 +913,10 @@ class ControlCenter(tk.Tk):
     def on_field_changed(self) -> None:
         self.schedule_refresh()
 
+    def on_slide_mode_changed(self) -> None:
+        self.rebuild_parameter_panels()
+        self.schedule_refresh()
+
     def toggle_method_parameters(self) -> None:
         self.capture_fields()
         self.method_expanded = not self.method_expanded
@@ -833,6 +933,7 @@ class ControlCenter(tk.Tk):
         presented = set(ESSENTIAL_FIELDS[self.task_var.get()])
         presented.update(RECOMMENDED_COMMON[self.task_var.get()])
         presented.update(module_info(self.module_var.get()).featured)
+        presented.update(self.field_vars)
         if self.task_var.get() == "train":
             if self.init_var.get() == "resume":
                 presented.update(("epoch", "load_iter", "epoch_count"))
@@ -903,16 +1004,27 @@ class ControlCenter(tk.Tk):
             key: self.values.get(key)
             for key in (
                 "dataroot",
+                *SPLIT_FIELDS,
                 "name",
                 "pretrained_name",
                 "checkpoints_dir",
                 "results_dir",
                 "gpu_ids",
+                "num_threads",
                 "phase",
             )
             if key in self.values
         }
+        if self.task_var.get() == "inference":
+            identity_fields.update({k: self.values[k] for k in ("tiled_inference", "use_slide_mask", *TILE_FIELDS, *MASK_FIELDS)
+                                    if k in self.values})
+        dataset = recommended_dataset_for(self.task_var.get(), saved_module)
+        if self.task_var.get() == "train" and saved.get("dataset_mode") == "labeled_unaligned":
+            dataset = "labeled_unaligned"
         for key in (
+            "dataroot",
+            *DATA_DIRECTORY_FIELDS,
+            *SPLIT_FIELDS,
             "model",
             "dataset_mode",
             "source_model",
@@ -924,7 +1036,7 @@ class ControlCenter(tk.Tk):
             saved.pop(key, None)
         saved.update(identity_fields)
         self.module_var.set(saved_module)
-        self.dataset_var.set(recommended_dataset_for(self.task_var.get(), saved_module))
+        self.dataset_var.set(dataset)
         self.configure_schema(reset=False, preserved=saved)
         self.set_status("已读取权重配置", "success")
 
@@ -937,6 +1049,7 @@ class ControlCenter(tk.Tk):
         self._refresh_timer = None
         self.capture_fields()
         self.sync_initialization_values()
+        self.update_layout_hint()
         try:
             command = build_command(
                 self.task_var.get(),
@@ -1013,8 +1126,13 @@ class ControlCenter(tk.Tk):
             task = payload["task"]
             module = payload["model_module"]
             dataset = payload["dataset_mode"]
-            values = payload["values"]
-            problems = composition_errors(module, {**values, "dataset_mode": dataset})
+            values = restore_directory_options(task, dataset, payload["values"])
+            if dataset == "labeled_unaligned" and task != "train":
+                raise ValueError("标签输入只适用于训练配置。")
+            # A saved label-input form can still need teacher files. Starting training
+            # runs the full checks after the user finishes filling it in.
+            problems = composition_errors(module, {**values, "dataset_mode": dataset},
+                                          require_teachers=dataset != "labeled_unaligned")
             if problems:
                 raise ValueError("\n".join(problems))
             if task not in {"train", "inference"} or module not in self.model_names:
@@ -1033,7 +1151,10 @@ class ControlCenter(tk.Tk):
         else:
             self.init_frame.pack_forget()
         self.configure_schema(reset=False, preserved=values)
-        self.set_status("配置已载入", "success")
+        if not values.get("dataroot") and any(payload["values"].get(key) for key in DATA_DIRECTORY_FIELDS):
+            self.set_status("配置已载入，请选择符合当前目录结构的数据集根目录。", "warning")
+        else:
+            self.set_status("配置已载入", "success")
 
     def copy_command(self) -> None:
         value = self.command_text.get("1.0", "end-1c")
@@ -1062,9 +1183,15 @@ class ControlCenter(tk.Tk):
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
+        executable = None
+        if sys.platform == "win32" and sys.prefix != sys.base_prefix:
+            # Directly own the worker PID instead of the Windows venv redirector.
+            executable = str(Path(sys._base_executable).with_name("python.exe"))
+            env["__PYVENV_LAUNCHER__"] = str(Path(sys.executable).with_name("python.exe"))
         try:
             self.process = subprocess.Popen(
                 command,
+                executable=executable,
                 cwd=ROOT,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -1248,10 +1375,14 @@ class ControlCenter(tk.Tk):
         try:
             base = output_directory(self.task_var.get(), self.values)
             image_dir = base / "web" / "images" if self.task_var.get() == "train" else base / "images"
+            tiled = self.task_var.get() == "inference" and coerce_bool(self.values.get("tiled_inference"))
+            if tiled:
+                image_dir = base / "previews"
             paths = []
             if image_dir.is_dir():
                 paths = sorted(
-                    (path for path in image_dir.iterdir() if path.suffix.lower() in {".png", ".jpg", ".jpeg", ".tif", ".tiff"}),
+                    (path for path in (image_dir.rglob("*") if tiled else image_dir.iterdir())
+                     if path.suffix.lower() in {".png", ".jpg", ".jpeg", ".tif", ".tiff"}),
                     key=lambda path: path.stat().st_mtime,
                     reverse=True,
                 )[:4]
@@ -1281,7 +1412,7 @@ class ControlCenter(tk.Tk):
                     photo = ImageTk.PhotoImage(image)
                 self.image_refs.append(photo)
                 label.configure(image=photo, text=path.name)
-            except OSError:
+            except (OSError, Image.DecompressionBombError):
                 label.configure(text=f"无法读取\n{path.name}", image="")
 
     def open_output(self) -> None:

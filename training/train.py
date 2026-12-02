@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import random
 import re
 import sys
@@ -222,7 +223,7 @@ def _initialize_model(model, opt, mode: str, source_dir: Path, resume_state) -> 
 
 
 def _save_checkpoint(model, suffix, epoch, total_iters, *, epoch_boundary):
-    """Weight-only mode deliberately never serializes optimizer/RNG/replay state."""
+    """Save model weights and keep resumable training state only for latest."""
     model.save_networks(suffix)
     if getattr(model.opt, 'weights_only', False):
         if not _is_main_process():
@@ -234,8 +235,8 @@ def _save_checkpoint(model, suffix, epoch, total_iters, *, epoch_boundary):
             networks=[name for name in model.model_names if isinstance(name, str)],
             checkpoint_type='network_weights_only',
         ))
-    else:
-        _save_state(model, str(suffix), epoch + 1 if epoch_boundary else epoch, total_iters)
+    elif suffix == 'latest':
+        _save_state(model, suffix, epoch + 1 if epoch_boundary else epoch, total_iters)
 
 
 def configure_runtime(opt):
@@ -292,7 +293,7 @@ def run_training(opt, user_args: list[str]) -> None:
     dataset = create_dataset(opt)
     dataset_size = len(dataset)
     if dataset_size <= 0:
-        raise RuntimeError(f"Training dataset is empty: {opt.dataroot}")
+        raise RuntimeError("No training images selected. Check the input directories and training split.")
     opt.data_size = dataset_size
     print(f"Training dataset size = {dataset_size}")
 
@@ -369,6 +370,9 @@ def run_training(opt, user_args: list[str]) -> None:
     )
 
     last_freeze_state = None
+    control_dir = os.environ.get('MLCGAN_QUEUE_CONTROL_DIR')
+    stop_request = Path(control_dir) / 'STOP' if control_dir else None
+    queue_pause = Path(control_dir) / 'PAUSE' if control_dir else None
     for epoch in range(opt.epoch_count, final_epoch + 1):
         epoch_start = time.time()
         iter_data_time = time.time()
@@ -391,6 +395,10 @@ def run_training(opt, user_args: list[str]) -> None:
             last_freeze_state = discriminator_frozen
 
         for batch_index, data in enumerate(dataset):
+            if stop_request is not None and stop_request.is_file():
+                emit_event('run_interrupted', epoch=epoch, total_iters=total_iters)
+                print('Stopped at a batch boundary; previous checkpoints are available if saved.')
+                return
             had_batches = True
             iter_start = time.time()
             data_time = iter_start - iter_data_time
@@ -507,7 +515,8 @@ def run_training(opt, user_args: list[str]) -> None:
             checkpoint_seconds=time.time() - checkpoint_start,
         )
         pause_file = getattr(opt, 'pause_file', None)
-        if pause_file and Path(pause_file).exists() and epoch < final_epoch:
+        pause_requested = (pause_file and Path(pause_file).exists()) or (queue_pause and queue_pause.is_file())
+        if pause_requested and epoch < final_epoch:
             if not complete_epoch_state:
                 _save_checkpoint(model, 'latest', epoch, total_iters, epoch_boundary=True)
                 if getattr(opt, 'weights_only', False):

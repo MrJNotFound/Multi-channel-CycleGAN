@@ -94,19 +94,20 @@ def inference_values(job, tiles, output, epoch, gpu_ids, batch_size, workers):
     source_model = original['model']
     parser, _ = build_option_parser('inference', source_model, 'single', original)
     known = {action.dest for action in parser._actions}
-    values = {key: value for key, value in original.items() if key in known}
+    values = {key: value for key, value in original.items()
+              if key in known and key not in {'dataroot', 'bf_dir', 'af_dir', 'image_dir'}}
     root = Path(tiles['root'])
     if original['input_nc'] == 2:
-        dataroot = root / 'testA'  # SingleDataset reads testA_BF and testA_AF.
+        values['dataroot'] = str(root)
     elif original['input_nc'] == 1:
         modality = Path(original['source_dir']).name.upper()
         if modality not in {'BF', 'AF'}:
             raise ValueError(f'Cannot identify single-channel source: {original["source_dir"]}')
-        dataroot = root / f'testA_{modality}'
+        values['dataroot'] = str(root / f'testA_{modality}')
     else:
         raise ValueError('Expected a BF, AF or BF+AF experiment.')
     values.update(model='test', source_model=source_model, dataset_mode='single',
-                  dataroot=str(dataroot), phase='test', epoch=str(epoch), load_iter=0,
+                  phase='test', epoch=str(epoch), load_iter=0,
                   results_dir=str(Path(output).resolve() / '.patches' / job['id']),
                   preprocess='none', no_flip=True, serial_batches=True, eval=True,
                   batch_size=batch_size, num_threads=workers, gpu_ids=gpu_ids,
@@ -183,7 +184,7 @@ def remove_temporary_tree(path, output):
 def stitch_outputs(directory, destination, tiles):
     import cv2
     from PIL import Image
-    from tool.patch_stitching import stitch_group
+    from tool.code_virtual_staining.patch_stitching import stitch_group
     destination = Path(destination)
     destination.mkdir(parents=True, exist_ok=True)
     results = []

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from pathlib import Path
 
 
@@ -36,20 +37,27 @@ def _has_option(arguments: list[str], option: str) -> bool:
 
 
 def run_inference(opt) -> None:
-    dataset = create_dataset(opt)
+    web_dir = Path(opt.results_dir) / opt.name / f"{opt.phase}_{opt.epoch}"
+    if opt.load_iter > 0:
+        web_dir = Path(f"{web_dir}_iter{opt.load_iter}")
+    tiled = getattr(opt, 'tiled_inference', False)
+    if tiled:
+        from inference.tiled import render_slide, slide_jobs
+        dataset = slide_jobs(opt, web_dir)
+    else:
+        if getattr(opt, 'use_slide_mask', False):
+            raise ValueError('使用大图掩膜时请启用大图分块推理。')
+        dataset = create_dataset(opt)
     dataset_size = len(dataset)
     total_images = min(dataset_size, opt.num_test)
     if total_images <= 0:
-        raise RuntimeError(f"Inference dataset is empty: {opt.dataroot}")
+        raise RuntimeError("No inference images selected. Check the input directories and num_test.")
 
     model = create_model(opt)
     model.setup(opt)
     if opt.eval:
         model.eval()
 
-    web_dir = Path(opt.results_dir) / opt.name / f"{opt.phase}_{opt.epoch}"
-    if opt.load_iter > 0:
-        web_dir = Path(f"{web_dir}_iter{opt.load_iter}")
     image_dir = web_dir / "images"
     image_dir.mkdir(parents=True, exist_ok=True)
     webpage = None
@@ -76,6 +84,20 @@ def run_inference(opt) -> None:
     for data in dataset:
         if processed >= total_images:
             break
+        if tiled:
+            last_update = 0.
+            def tile_progress(done, total):
+                nonlocal last_update
+                now = time.monotonic()
+                if done == total or now - last_update >= 0.25:
+                    emit_event("slide_progress", image=processed + 1, images=total_images,
+                               filename=str(data[0]), tile=done, tiles=total)
+                    last_update = now
+            render_slide(data, model, opt, web_dir, webpage, tile_progress)
+            processed += 1
+            print(f"Processed {processed}/{total_images} images", flush=True)
+            emit_event("progress", task="inference", current=processed, total=total_images)
+            continue
         model.set_input(data)
         model.test()
         if not model.fake.isfinite().all().item():

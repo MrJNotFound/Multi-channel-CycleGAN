@@ -6,6 +6,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from .flat_field import apply_flat_field, flat_field_reference_paths, load_flat_field
 from .images import read_image, rotate_image, write_image
 
 
@@ -21,6 +22,8 @@ class MosaicOptions:
     direction_height: str
     fill_gaps: bool
     blend_overlaps: bool
+    flat_field: bool = False
+    flat_field_reference: str | tuple[str, ...] | None = None
 
     @property
     def track_coverage(self):
@@ -41,13 +44,28 @@ def prepare_tile(image, angle, scale, track_coverage):
 
 
 def local_preview_indices(index, count, rows, cols):
-    """Return a real rectangular window up to 2×2 within the selected group."""
+    """Return a centered 3×3 neighborhood, clipped to a real rectangular grid."""
+    if rows < 1 or cols < 1 or not 0 <= index < count:
+        raise ValueError("预览图像索引或拼接行列数无效。")
     group_start = index // (rows * cols) * (rows * cols)
+    group_count = min(rows * cols, count - group_start)
     row, col = divmod(index - group_start, cols)
-    preview_cols = min(2, cols - col, count - index)
-    preview_rows = 1 + int(row + 1 < rows and index + cols + preview_cols <= count)
-    indices = [index + r * cols + c for r in range(preview_rows) for c in range(preview_cols)]
-    return (preview_rows, preview_cols), indices
+    first_row, last_row = max(0, row - 1), min(rows, row + 2, (group_count + cols - 1) // cols)
+    first_col, last_col = max(0, col - 1), min(cols, col + 2)
+    available_cols = min(cols, group_count - (last_row - 1) * cols)
+    if available_cols < last_col:
+        # The final group can end partway through a row. Keep the selected
+        # tile and a real rectangle rather than shifting tiles into empty slots.
+        if last_row - 1 == row:
+            last_col = available_cols
+        else:
+            last_row -= 1
+    indices = [
+        group_start + r * cols + c
+        for r in range(first_row, last_row)
+        for c in range(first_col, last_col)
+    ]
+    return (last_row - first_row, last_col - first_col), indices
 
 
 def _join_along_axis(images, axis, overlap, threshold, append):
@@ -94,9 +112,21 @@ def stitch_images_mosaic(
     return _join_along_axis(row_images, 0, overlap_height, black_threshold, direction_height == "向下")
 
 
-def render_mosaic(images, options, *, scale=1.0, overlap_scale=None):
+def render_mosaic(images, options, *, scale=1.0, overlap_scale=None, flat_field=None, source_shape=None):
     tiles, masks = [], []
+    gain = None
+    first_shape = None
     for image in images:
+        if first_shape is None:
+            first_shape = image.shape
+            if flat_field is not None:
+                if flat_field.source_shape != (source_shape or image.shape[:2]):
+                    raise ValueError("空白场图或估计平场的尺寸必须与原始图块一致。")
+                gain = flat_field.gain_for(image.shape)
+        elif image.shape != first_shape:
+            raise ValueError("组内图像尺寸或通道数不一致。")
+        if gain is not None:
+            image = apply_flat_field(image, gain)
         tile, mask = prepare_tile(image, options.angle, scale, options.track_coverage)
         if tiles and tile.shape != tiles[0].shape:
             raise ValueError("组内图像尺寸或通道数不一致。")
@@ -127,6 +157,8 @@ def export_mosaics(paths, destination, options, scale, *, progress, check_interr
         target.with_name(f"{target.stem}_{index:04d}{target.suffix}") for index in range(1, groups + 1)
     ]
     source_paths = {Path(path).resolve() for path in paths}
+    references = flat_field_reference_paths(options.flat_field_reference) if options.flat_field else ()
+    source_paths.update(Path(path).resolve() for path in references)
     if any(output.resolve() in source_paths for output in targets):
         raise ValueError("输出路径会覆盖输入图像，请更换文件名或目录。")
     if groups > 1:
@@ -142,12 +174,20 @@ def export_mosaics(paths, destination, options, scale, *, progress, check_interr
                 raise ValueError(f"无法读取图像：{Path(path).name}")
             yield tile
 
+    reference_field = None
+    if references:
+        reference_field = load_flat_field((), references, check_interrupted)
+
     saved, errors = [], []
     for index, output in enumerate(targets, 1):
         check_interrupted()
         start = (index - 1) * group_size
+        group = paths[start:start + group_size]
         try:
-            result = render_mosaic(read_tiles(paths[start:start + group_size]), options, scale=scale)
+            field = reference_field
+            if options.flat_field and field is None:
+                field = load_flat_field(group, None, check_interrupted)
+            result = render_mosaic(read_tiles(group), options, scale=scale, flat_field=field)
             check_interrupted()
             write_image(output, result)
             saved.append(output)

@@ -59,15 +59,20 @@ class DualChannelDataset(BaseDataset):
         self.A_size = len(self.A_pairs)
 
         # Domain B: H&E images (optional — may not exist during test/inference)
-        self.dir_B = getattr(opt, 'target_dir', None) or os.path.join(opt.dataroot, opt.phase + "B")
-        if os.path.isdir(self.dir_B):
+        self.dir_B = getattr(opt, 'target_dir', None)
+        if not self.dir_B and opt.dataroot:
+            self.dir_B = os.path.join(opt.dataroot, opt.phase + "B")
+        if self.dir_B and os.path.isdir(self.dir_B):
             self.B_paths = sorted(make_dataset(self.dir_B, opt.max_dataset_size))
             self.has_B = True
         else:
-            print(f"Warning: {self.dir_B} not found — domain B will be dummy tensors (inference-only mode).")
+            if self.dir_B:
+                print(f"Warning: {self.dir_B} not found — domain B will be dummy tensors (inference-only mode).")
             self.B_paths = []
             self.has_B = False
         self.B_size = len(self.B_paths) if self.has_B else 0
+        if getattr(opt, "isTrain", False) and not self.B_size:
+            raise ValueError(f"No training images found in the target directory: {self.dir_B}")
         btoA = self.opt.direction == "BtoA"
         output_nc = self.opt.input_nc if btoA else self.opt.output_nc
         self.transform_B = get_transform(self.opt, grayscale=(output_nc == 1))

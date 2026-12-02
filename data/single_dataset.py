@@ -3,14 +3,22 @@ from data.base_dataset import BaseDataset, get_params, get_transform
 from data.image_folder import make_dataset
 from PIL import Image
 import torch
+from options.dataset_paths import dataset_folders
 
 
 class SingleDataset(BaseDataset):
     """This dataset class can load a set of images specified by the path --dataroot /path/to/data.
 
     It can be used for generating CycleGAN results only for one side with the model option '-model test'.
-    Supports dual-channel input when --input_nc 2 by loading from {dataroot}_BF and {dataroot}_AF directories.
+    Dual-channel inference reads testA_BF and testA_AF under the selected root.
     """
+
+    @staticmethod
+    def modify_commandline_options(parser, is_train):
+        parser.add_argument('--image_dir', help='single input image directory')
+        parser.add_argument('--bf_dir', help='input brightfield image directory')
+        parser.add_argument('--af_dir', help='input autofluorescence image directory')
+        return parser
 
     def __init__(self, opt):
         """Initialize this dataset class.
@@ -23,8 +31,12 @@ class SingleDataset(BaseDataset):
 
         if input_nc == 2:
             # Dual-channel mode: load BF + AF from separate dirs, matched by filename
-            self.dir_bf = opt.dataroot + "_BF"
-            self.dir_af = opt.dataroot + "_AF"
+            folders = dataset_folders(opt.dataroot, "single", False, vars(opt))
+            # Older CLI jobs passed a shared path prefix instead of an existing directory.
+            if not os.path.isdir(opt.dataroot):
+                folders = {"bf_dir": str(opt.dataroot) + "_BF", "af_dir": str(opt.dataroot) + "_AF"}
+            self.dir_bf = getattr(opt, 'bf_dir', None) or folders["bf_dir"]
+            self.dir_af = getattr(opt, 'af_dir', None) or folders["af_dir"]
             bf_paths = sorted(make_dataset(self.dir_bf, opt.max_dataset_size))
             af_paths = sorted(make_dataset(self.dir_af, opt.max_dataset_size))
             af_dict = {os.path.basename(p): p for p in af_paths}
@@ -39,13 +51,10 @@ class SingleDataset(BaseDataset):
             self.A_paths = [p[0] for p in self.bf_af_pairs]  # for __len__
             self.transform = get_transform(self.opt, grayscale=True)
             self.dual_channel = True
-        elif input_nc == 1:
-            self.A_paths = sorted(make_dataset(opt.dataroot, opt.max_dataset_size))
-            self.transform = get_transform(opt, grayscale=True)
-            self.dual_channel = False
         else:
-            self.A_paths = sorted(make_dataset(opt.dataroot, opt.max_dataset_size))
-            self.transform = get_transform(opt, grayscale=False)
+            directory = getattr(opt, 'image_dir', None) or opt.dataroot
+            self.A_paths = sorted(make_dataset(directory, opt.max_dataset_size))
+            self.transform = get_transform(opt, grayscale=input_nc == 1)
             self.dual_channel = False
 
     def __getitem__(self, index):

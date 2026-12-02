@@ -29,26 +29,24 @@ def test_gap_fill_repairs_padding_and_internal_holes_without_touching_data(stitc
     np.testing.assert_array_equal(image, before)
 
 
-def test_color_normalization_keeps_a_single_ramp_across_tile_boundaries(stitching):
+def test_overlap_blends_linearly_and_keeps_original_pixels_outside_overlap(stitching):
     height, width, overlap = 40, 64, 24
     step = width - overlap
     x = np.arange(width + step, dtype=np.uint16)
     reference = np.broadcast_to((x[:, None] + [70, 77, 90]) * 120, (height, width + step, 3))
     left = reference[:, :width].astype(np.uint16)
     right = (reference[:, step:] + [1200, 2400, 4800]).astype(np.uint16)
-    # A valid outlier should not skew the median offset estimate.
-    right[5:9, :10] = 40000
-
-    original = stitching([left, right], (1, 2), overlap_width=overlap)
     corrected = stitching([left, right], (1, 2), overlap_width=overlap, blend_overlaps=True)
     reversed_result = stitching(
         [right, left], (1, 2), overlap_width=overlap, blend_overlaps=True, direction_width="向右"
     )
 
-    assert corrected.dtype == original.dtype == np.uint16
-    assert corrected.shape == original.shape
-    assert np.diff(original[0].astype(int), axis=0).max() > 1000
-    np.testing.assert_allclose(np.diff(corrected[0].astype(int), axis=0), 120, atol=2)
+    assert corrected.dtype == np.uint16 and corrected.shape == reference.shape
+    np.testing.assert_array_equal(corrected[:, :step], left[:, :step])
+    np.testing.assert_array_equal(corrected[:, width:], right[:, overlap:])
+    weights = ((np.arange(overlap) + 0.5) / overlap)[:, None]
+    expected = np.rint(left[:, step:] * (1 - weights) + right[:, :overlap] * weights)
+    np.testing.assert_allclose(corrected[:, step:width], expected, atol=1)
     np.testing.assert_array_equal(corrected, reversed_result)
 
 
@@ -83,7 +81,7 @@ def test_options_reach_preview_and_saved_image(stitching, tmp_path, monkeypatch)
         assert previews[-1].min() == 0
         page.chk_fill_gaps.setChecked(True)
         preview = previews[-1]
-        assert preview.min() > 0 and np.ptp(preview) < 12
+        assert preview.min() == 110 and preview.max() == 160
         # A rounded resize must sample the image and its coverage at the same coordinates.
         tile, coverage = prepare_tile(np.full((96, 112), 110, np.uint8), 6, 0.53, True)
         np.testing.assert_array_equal(tile != 0, coverage != 0)

@@ -44,10 +44,10 @@ if __name__ == "__main__":
     # 假设 image_paths = ["a.png", "b.png", "c.png",...], grid_rows=4, grid_cols=5
     # 你可以用glob等来批量获取图片列表
     import glob
-    img_dir = r"C:\Users\30927\Desktop\img_histology\stain_bone\block_face\original\bone_2"
-    out_dir = r"C:\Users\30927\Desktop\img_histology\stain_bone\block_face\original\bone_21"
-    grid_rows, grid_cols = 13, 12
+    img_dir = r"C:\Users\30927\Desktop\img_histology\stitch\bone\mouse_bone_unstained_stich_20x_01"
+    out_dir = r"C:\Users\30927\Desktop\img_histology\stitch\bone\mouse_bone_unstained_stich_20x_011"
+    grid_rows, grid_cols = 10, 10
 
     # 以文件名排序为例，请按S型扫描现有顺序排列！
-    image_paths = sorted(glob.glob(os.path.join(img_dir, "*.png")))  # 按需更换扩展名
+    image_paths = sorted(glob.glob(os.path.join(img_dir, "*.jpg")))  # 按需更换扩展名
     s_to_raster_rename(image_paths, grid_rows, grid_cols, out_dir)

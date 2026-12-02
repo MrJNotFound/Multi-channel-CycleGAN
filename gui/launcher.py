@@ -20,8 +20,10 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from models.registry import (
-    COMPONENT_LABELS, MODEL_SPECS, composition_errors,
+    COMPONENT_LABELS, FUSION_BACKBONES, MODEL_SPECS, composition_errors, semantic_weight,
 )
+from options.dataset_paths import DATA_DIRECTORY_FIELDS, dataset_folders
+from options.slide_options import TILE_FIELDS, MASK_FIELDS, slide_folders, validate_slide_options
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -121,8 +123,6 @@ class DatasetInfo:
     key: str
     label: str
     description: str
-    layout_train: tuple[str, ...]
-    layout_inference: tuple[str, ...]
 
 
 DATASETS: dict[str, DatasetInfo] = {
@@ -130,36 +130,30 @@ DATASETS: dict[str, DatasetInfo] = {
         "dual_channel",
         "双通道 BF + AF",
         "按文件名匹配 BF/AF，并对两路图像应用完全相同的空间变换。",
-        ("trainA_BF/", "trainA_AF/", "trainB/"),
-        ("testA_BF/", "testA_AF/"),
     ),
     "unaligned": DatasetInfo(
         "unaligned",
         "无配对 A / B",
         "从两个域独立采样，适合 CycleGAN、SPIF-Single、CUT 和 UTOM。",
-        ("trainA/", "trainB/"),
-        ("testA/", "testB/"),
+    ),
+    "labeled_unaligned": DatasetInfo(
+        "labeled_unaligned", "标签输入 · 无配对 A / B",
+        "端面与 H&E 独立抽样，各输入图块与本域同名 PNG 同步裁剪。",
     ),
     "aligned": DatasetInfo(
         "aligned",
         "配对左右拼接",
         "每张图像左半为 A、右半为 B，适合 Pix2Pix。",
-        ("train/",),
-        ("test/",),
     ),
     "single": DatasetInfo(
         "single",
         "单目录推理",
-        "直接读取 dataroot 中的图像；双通道时读取 dataroot_BF 与 dataroot_AF。",
-        (),
-        ("<dataroot>/",),
+        "读取所选输入图像。双通道推理按文件名匹配 BF 和 AF。",
     ),
     "colorization": DatasetInfo(
         "colorization",
         "着色数据集",
         "为 colorization 模型提供 Lab 色彩空间数据。",
-        ("train/",),
-        ("test/",),
     ),
 }
 
@@ -188,6 +182,22 @@ AUTO_OPTIONS = {
     "dataset_mode",
     "source_model",
     "gui_events",
+}
+
+_NORMALIZATION_CHOICES = ("instance", "batch", "none", "syncbatch")
+# Legacy arguments expose their supported values as text. Use these lists for
+# the editors while retaining the command-line parser's existing behavior.
+_EDITOR_CHOICES = {
+    "preprocess": ("resize_and_crop", "crop", "scale_width", "scale_width_and_crop", "none"),
+    "direction": ("AtoB", "BtoA"),
+    "netG": (*FUSION_BACKBONES, "resnet_4blocks", "unet_256", "unet_128"),
+    "netD": ("basic", "n_layers", "pixel"),
+    "norm": _NORMALIZATION_CHOICES,
+    "normG": _NORMALIZATION_CHOICES,
+    "normD": _NORMALIZATION_CHOICES,
+    "init_type": ("normal", "xavier", "kaiming", "orthogonal"),
+    "gan_mode": ("lsgan", "vanilla", "wgangp", "nonsaturating"),
+    "lr_policy": ("linear", "step", "plateau", "cosine"),
 }
 
 SECTION_ORDER = ("运行与设备", "数据与增强", "网络结构", "优化与损失", "保存与记录", "其他")
@@ -241,6 +251,7 @@ SECTION_FIELDS = {
         "spif_version",
     },
     "优化与损失": {
+        "lambda_sem_A", "lambda_sem_B", "teacher_A", "teacher_B",
         "n_epochs",
         "n_epochs_decay",
         "epoch_count",
@@ -275,7 +286,7 @@ SECTION_FIELDS = {
 
 
 LABELS = {
-    "dataroot": "数据路径",
+    "dataroot": "数据集根目录",
     "name": "实验名称",
     "checkpoints_dir": "检查点根目录",
     "results_dir": "结果根目录",
@@ -290,7 +301,7 @@ LABELS = {
     "input_nc": "输入通道",
     "output_nc": "输出通道",
     "batch_size": "批大小",
-    "num_threads": "数据线程",
+    "num_threads": "数据加载子进程数",
     "load_size": "载入尺寸",
     "crop_size": "裁剪尺寸",
     "preprocess": "图像预处理",
@@ -341,6 +352,18 @@ LABELS = {
     "use_wandb": "启用 W&B",
     "wandb_project_name": "W&B 项目名",
     "save_inputs": "保存推理输入",
+    "tiled_inference": "大图分块推理",
+    "tile_width": "图块宽度（px）",
+    "tile_height": "图块高度（px）",
+    "overlap_x": "水平重叠（px）",
+    "overlap_y": "垂直重叠（px）",
+    "tile_scale": "大图采样倍率",
+    "tile_blend": "重叠融合权重",
+    "slide_format": "拼接输出格式",
+    "use_slide_mask": "根据掩膜抠图",
+    "slide_mask_path": "掩膜文件或目录",
+    "slide_mask_type": "掩膜类型",
+    "background_color": "背景颜色",
     "make_report": "生成推理 HTML 报告",
     "output_suffix": "输出文件后缀",
     "verbose": "打印网络详情",
@@ -349,6 +372,21 @@ LABELS = {
     "lambda_B": "B 循环损失",
     "lambda_identity": "恒等映射损失",
     "lambda_content": "内容损失总权重",
+    "lambda_sem_A": "端面 → H&E 语义权重（0 关闭）",
+    "lambda_sem_B": "H&E → 端面语义权重（0 关闭）",
+    "teacher_B": "H&E 分割教师权重文件",
+    "semantic_downsample": "语义分支下采样倍数",
+    "teacher_A": "端面分割教师权重文件",
+    "source_mask_dir": "端面标签目录",
+    "target_mask_dir": "H&E 标签目录",
+    "source_dir": "A 域原图目录",
+    "target_dir": "B 域原图目录",
+    "bf_dir": "明场 BF 图块目录",
+    "af_dir": "自发荧光 AF 图块目录",
+    "image_dir": "输入图像目录",
+    "paired_dir": "左右拼接的 A/B 图像目录",
+    "source_split": "端面训练划分文件",
+    "target_split": "H&E 训练划分文件",
     "lambda_sp": "细结构梯度损失",
     "lambda_intensity": "粗粒度强度损失",
     "sp_grad_decay_fraction": "梯度引导占比",
@@ -389,6 +427,8 @@ RECOMMENDED_COMMON = {
         "input_nc",
         "output_nc",
         "batch_size",
+        "num_threads",
+        "preprocess",
         "load_size",
         "crop_size",
         "n_epochs",
@@ -434,12 +474,12 @@ def dataset_info(name: str) -> DatasetInfo:
         name,
         name.replace("_", " ").title(),
         "由仓库动态发现的数据模块。",
-        (),
-        (),
     )
 
 
-def option_label(dest: str) -> str:
+def option_label(dest: str, dataset_mode: str | None = None) -> str:
+    if dataset_mode == "labeled_unaligned" and dest in ("source_dir", "target_dir"):
+        return "端面图块目录" if dest == "source_dir" else "H&E 图块目录"
     return LABELS.get(dest, dest.replace("_", " ").title())
 
 
@@ -496,6 +536,8 @@ def discover_datasets(task: str = "train") -> list[str]:
         if name in {"base", "template"}:
             continue
         if task == "train" and name == "single":
+            continue
+        if task != "train" and name == "labeled_unaligned":
             continue
         if data is not None:
             try:
@@ -582,6 +624,9 @@ def option_specs(
             and action.nargs == "?"
             and action.const is True
         )
+        choices = action.choices or _EDITOR_CHOICES.get(action.dest, ())
+        if action.dest == "netG" and MODEL_SPECS[model_module].fusion == "fusion":
+            choices = FUSION_BACKBONES
         specs.append(
             OptionSpec(
                 action.dest,
@@ -589,7 +634,7 @@ def option_specs(
                 tuple(action.option_strings),
                 action.default,
                 action.help or "",
-                tuple(action.choices or ()),
+                tuple(choices),
                 bool(action.required),
                 store_true or store_false or boolean_value,
                 store_false,
@@ -717,6 +762,16 @@ def build_command(
     enriched["model"] = parser_model
     enriched["source_model"] = model_module
     enriched["dataset_mode"] = dataset_mode
+    if task == "inference":
+        if not coerce_bool(enriched.get("tiled_inference")):
+            for key in (*TILE_FIELDS, *MASK_FIELDS, "use_slide_mask"):
+                enriched.pop(key, None)
+        else:
+            for key in ("preprocess", "load_size", "crop_size", "num_threads", "aspect_ratio"):
+                enriched.pop(key, None)
+            if not coerce_bool(enriched.get("use_slide_mask")):
+                for key in MASK_FIELDS:
+                    enriched.pop(key, None)
     errors = composition_errors(model_module, enriched)
     if errors:
         raise ValueError("\n".join(errors))
@@ -750,9 +805,14 @@ def _saved_option_value(text: str) -> Any:
     if lowered == "-inf":
         return float("-inf")
     try:
-        return ast.literal_eval(text)
+        value = ast.literal_eval(text)
     except (SyntaxError, ValueError):
         return text
+    # CUT writes nce_layers as a comma-separated string. Actual tuple options
+    # in train_opt.txt include parentheses from their Python representation.
+    if isinstance(value, tuple) and not text.startswith("("):
+        return text
+    return value
 
 
 def load_checkpoint_configuration(directory: Path) -> dict[str, Any]:
@@ -798,17 +858,53 @@ def _resolved(path_value: Any) -> Path:
     return path if path.is_absolute() else ROOT / path
 
 
-def _required_dataset_dirs(task: str, dataset_mode: str, phase: str, root: Path) -> list[Path]:
-    if dataset_mode == "dual_channel":
-        result = [root / f"{phase}A_BF", root / f"{phase}A_AF"]
-        if task == "train":
-            result.append(root / f"{phase}B")
-        return result
-    if dataset_mode == "unaligned":
-        return [root / f"{phase}A", root / f"{phase}B"]
-    if dataset_mode in {"aligned", "colorization"}:
-        return [root / phase]
-    return []
+def restore_directory_options(task, mode, saved):
+    """Recover a previous form's root only if its active folders match one layout."""
+    values = dict(saved)
+    if mode not in DATASETS:
+        return values
+    explicit = {key: _resolved(values[key]) for key in DATA_DIRECTORY_FIELDS if values.get(key)}
+    for key in DATA_DIRECTORY_FIELDS:
+        values.pop(key, None)
+    if not explicit:
+        if mode == "single" and values.get("dataroot"):
+            root = _resolved(values["dataroot"])
+            folders = dataset_folders(root.parent, mode, False, values)
+            phase = values.get("phase") or "test"
+            if ("bf_dir" in folders and root.name == phase + "A" and not root.is_dir()
+                    and all(path.is_dir() for path in folders.values())):
+                values["dataroot"] = str(root.parent)
+        return values
+    if mode == "unaligned" and any(semantic_weight(values, side) > 0 for side in ("A", "B")):
+        mode = "labeled_unaligned"
+    root = _resolved(values.get("dataroot") or ".")
+    keys = dataset_folders(root, mode, task == "train", values)
+    active = {key: path for key, path in explicit.items() if key in keys}
+    if not active:
+        return values
+    first = next(iter(active.values()))
+    candidates = ([root] if values.get("dataroot") else []) + [first, first.parent]
+    values["dataroot"] = ""
+    for candidate in candidates:
+        paths = dataset_folders(candidate, mode, task == "train", values)
+        if all(paths[key] == path for key, path in active.items()):
+            values["dataroot"] = str(candidate)
+            break
+    return values
+
+
+def dataset_layout_text(task, mode, values):
+    selected = values.get("dataroot")
+    root = _resolved(selected or ".")
+    tiled = task == "inference" and coerce_bool(values.get("tiled_inference"))
+    folders = slide_folders(root, mode, values) if tiled else dataset_folders(root, mode, task == "train", values)
+    lines = []
+    for key, path in folders.items():
+        location = path.relative_to(root) if path.is_relative_to(root) else path
+        lines.append(f"{option_label(key, mode)}　{'根目录中的图像' if path == root else location}")
+    if mode == "labeled_unaligned":
+        lines.append("标签按本域图块的相对路径和主文件名匹配，使用单通道类别 ID PNG。")
+    return "\n".join(lines)
 
 
 def validate_configuration(
@@ -820,19 +916,14 @@ def validate_configuration(
 ) -> ValidationReport:
     errors: list[str] = composition_errors(model_module, {**values, "dataset_mode": dataset_mode})
     warnings: list[str] = []
+    tiled = task == "inference" and coerce_bool(values.get("tiled_inference"))
     name = str(values.get("name", "")).strip()
-    dataroot = str(values.get("dataroot", "")).strip()
     if not name:
         errors.append("请填写实验名称；它同时决定检查点目录。")
-    if not dataroot:
-        errors.append("请选择数据路径。")
-        root = None
-    else:
-        root = _resolved(dataroot)
 
     info = module_info(model_module)
     recommended_dataset = recommended_dataset_for(task, model_module)
-    if dataset_mode != recommended_dataset:
+    if dataset_mode != recommended_dataset and dataset_mode != "labeled_unaligned":
         warnings.append(
             f"{info.label} 在当前任务中通常搭配 "
             f"{dataset_info(recommended_dataset).label}；"
@@ -850,22 +941,18 @@ def validate_configuration(
     if dataset_mode == "dual_channel" and input_nc != 2:
         errors.append("双通道数据模块要求 input_nc=2。")
 
-    phase = str(values.get("phase", "train" if task == "train" else "test"))
-    if root:
-        if dataset_mode == "single" and input_nc == 2:
-            # The repository's single dataset treats dataroot as a shared
-            # prefix and reads sibling <dataroot>_BF / <dataroot>_AF folders.
-            required_dirs = [Path(f"{root}_BF"), Path(f"{root}_AF")]
-        elif root.is_dir():
-            required_dirs = _required_dataset_dirs(
-                task, dataset_mode, phase, root
-            )
+    selected = display_value(values.get("dataroot")).strip()
+    if not selected:
+        errors.append("请选择数据集根目录。")
+    else:
+        root = _resolved(selected)
+        if not root.is_dir():
+            errors.append(f"数据集根目录不存在：{root}")
         else:
-            required_dirs = []
-            errors.append(f"数据路径不存在或不是文件夹：{root}")
-        missing = [path for path in required_dirs if not path.is_dir()]
-        if missing:
-            errors.append("数据目录结构缺少：\n" + "\n".join(str(path) for path in missing))
+            folders = slide_folders(root, dataset_mode, values) if tiled else dataset_folders(root, dataset_mode, task == "train", values)
+            for key, path in folders.items():
+                if not path.is_dir():
+                    errors.append(f"{option_label(key, dataset_mode)}不存在：{path}")
 
     try:
         batch_size = int(str(values.get("batch_size", 1)))
@@ -873,13 +960,14 @@ def validate_configuration(
             errors.append("批大小必须大于 0。")
     except ValueError:
         errors.append("批大小必须是整数。")
-    try:
-        load_size = int(str(values.get("load_size", 0)))
-        crop_size = int(str(values.get("crop_size", 0)))
-        if "crop" in str(values.get("preprocess", "")) and load_size < crop_size:
-            errors.append("启用裁剪时，载入尺寸不能小于裁剪尺寸。")
-    except ValueError:
-        errors.append("载入尺寸和裁剪尺寸必须是整数。")
+    if not tiled:
+        try:
+            load_size = int(str(values.get("load_size", 0)))
+            crop_size = int(str(values.get("crop_size", 0)))
+            if "crop" in str(values.get("preprocess", "")) and load_size < crop_size:
+                errors.append("启用裁剪时，载入尺寸不能小于裁剪尺寸。")
+        except ValueError:
+            errors.append("载入尺寸和裁剪尺寸必须是整数。")
 
     gpu_ids = str(values.get("gpu_ids", "-1")).replace(" ", "")
     if not re.fullmatch(r"-1|\d+(?:,\d+)*", gpu_ids):
@@ -900,6 +988,14 @@ def validate_configuration(
         errors.append("加载 Iteration 必须是整数。")
 
     if task == "train":
+        if dataset_mode == "labeled_unaligned":
+            for source, target in (("A", "B"), ("B", "A")):
+                teacher = values.get("teacher_" + target)
+                if semantic_weight(values, source) > 0 and teacher and not _resolved(teacher).is_file():
+                    errors.append(f"分割教师权重文件不存在：{teacher}")
+            for key in ("source_split", "target_split"):
+                if values.get(key) and not _resolved(values[key]).is_file():
+                    errors.append(f"{option_label(key)}不存在：{values[key]}")
         if initialization not in {"fresh", "resume", "finetune"}:
             errors.append("未知的训练初始化方式。")
         source_name = name
@@ -967,6 +1063,14 @@ def validate_configuration(
         except (TypeError, ValueError):
             errors.append("学习率必须是数字。")
     else:
+        if tiled:
+            try:
+                masked = coerce_bool(values.get("use_slide_mask"))
+                validate_slide_options({**values, "use_slide_mask": masked})
+                if masked and not _resolved(values["slide_mask_path"]).exists():
+                    errors.append("找不到所选掩膜文件或目录。")
+            except (ValueError, TypeError) as exc:
+                errors.append(str(exc))
         try:
             if int(str(values.get("num_test", 0))) <= 0:
                 errors.append("最多推理图像必须大于 0。")
@@ -998,7 +1102,7 @@ def output_directory(task: str, values: Mapping[str, Any]) -> Path:
 @dataclass
 class ProgressState:
     phase: str = "等待启动"
-    current: int = 0
+    current: float = 0
     total: int = 0
     epoch: int = 0
     final_epoch: int = 0
@@ -1094,6 +1198,12 @@ class ProgressParser:
                 self.state.current = int(event.get("current", 0))
                 self.state.total = int(event.get("total", 0))
                 self.state.phase = f"推理 {self.state.current}/{self.state.total}"
+        elif event_type == "slide_progress":
+            image, images = int(event["image"]), int(event["images"])
+            tile, tiles = int(event["tile"]), int(event["tiles"])
+            self.state.current = image - 1 + tile / tiles
+            self.state.total = images
+            self.state.phase = f"大图 {image}/{images} · 图块 {tile}/{tiles} · {event['filename']}"
         elif event_type == "metrics":
             self.state.metrics = {
                 str(key): float(value)

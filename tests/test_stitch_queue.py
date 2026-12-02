@@ -19,6 +19,15 @@ def paired_tiles(root, coordinates=((0, 0),)):
     return queue.audit_tiles(root)
 
 
+def test_inference_uses_selected_tiles_instead_of_training_directories(tmp_path):
+    tiles = {"root": str(tmp_path / "validation"), "count": 2}
+    job = {"id": "dual", "values": {"model": "cycle_gan_dual_stack_base", "input_nc": 2,
+                                    "dataroot": "training", "bf_dir": "training/BF", "af_dir": "training/AF"}}
+    values = queue.inference_values(job, tiles, tmp_path, 1, "-1", 1, 0)
+    assert Path(values["dataroot"]) == Path(tiles["root"])
+    assert "bf_dir" not in values and "af_dir" not in values
+
+
 def test_audit_rejects_missing_pair_and_coordinate_gap(tmp_path):
     source = tmp_path / 'inputs'
     paired_tiles(source, ((0, 0), (128, 0)))

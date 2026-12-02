@@ -115,6 +115,15 @@ def reinhard_normalize_bgr(
     return out_bgr
 
 
+def bgr_to_float_lab(image):
+    return cv2.cvtColor(image.astype(np.float32) / 255, cv2.COLOR_BGR2LAB)
+
+
+def reinhard_lab_gain(reference_std, target_std):
+    # A constant target channel can shift its mean but cannot gain variation.
+    return np.divide(reference_std, target_std, out=np.ones(3), where=target_std > 1e-4).astype(np.float32)
+
+
 def reinhard_normalize_masked_bgr(
     reference_bgr: np.ndarray,
     target_bgr: np.ndarray,
@@ -152,13 +161,12 @@ def reinhard_normalize_masked_bgr(
         mean, std = cv2.meanStdDev(lab, mask=mask)
         return mean.ravel(), std.ravel()
 
-    reference_lab = cv2.cvtColor(reference_bgr.astype(np.float32)/255, cv2.COLOR_BGR2LAB)
-    target_lab = cv2.cvtColor(target_bgr.astype(np.float32)/255, cv2.COLOR_BGR2LAB)
+    reference_lab = bgr_to_float_lab(reference_bgr)
+    target_lab = bgr_to_float_lab(target_bgr)
     ref_mean, ref_std = lab_stats(reference_lab, reference_mask)
     tgt_mean, tgt_std = lab_stats(target_lab, target_mask)
     del reference_lab
-    gain = np.divide(ref_std, tgt_std, out=np.ones(3), where=tgt_std > 1e-4).astype(np.float32)
-    # 恒定通道无法凭空产生参考图的变化，只做均值平移。
+    gain = reinhard_lab_gain(ref_std, tgt_std)
     normalized_lab = (target_lab-tgt_mean.astype(np.float32))*gain+ref_mean.astype(np.float32)
     normalized = cv2.cvtColor(normalized_lab, cv2.COLOR_LAB2BGR)
     normalized = np.clip(normalized*255, 0, 255)

@@ -13,6 +13,33 @@ from training.experiment_queue import (latest_weight_epoch, run_jobs,
 from training.train import _prepare_resume, _save_checkpoint, configure_runtime
 
 
+def test_numbered_checkpoints_keep_weights_and_only_latest_restores_state(tmp_path):
+    net = torch.nn.Linear(2, 2)
+    optimizer = torch.optim.Adam(net.parameters())
+    net(torch.ones(1, 2)).sum().backward()
+    optimizer.step()
+    opt = SimpleNamespace(weights_only=False, epoch='latest', load_iter=0, epoch_count=1)
+    model = SimpleNamespace(opt=opt, save_dir=tmp_path, model_names=['G_A'],
+                            optimizers=[optimizer], schedulers=[])
+    model.save_networks = lambda suffix: torch.save(net.state_dict(), tmp_path / f'{suffix}_net_G_A.pth')
+
+    _save_checkpoint(model, 'latest', 1, 2000, epoch_boundary=True)
+    _save_checkpoint(model, '1', 1, 2000, epoch_boundary=True)
+    _save_checkpoint(model, 'iter_3000', 2, 3000, epoch_boundary=False)
+    _save_checkpoint(model, 'latest', 2, 4000, epoch_boundary=True)
+    _save_checkpoint(model, '2', 2, 4000, epoch_boundary=True)
+
+    assert [path.name for path in tmp_path.glob('*training_state.pth')] == ['latest_training_state.pth']
+    assert {path.name for path in tmp_path.glob('*_net_G_A.pth')} == {
+        'latest_net_G_A.pth', '1_net_G_A.pth', '2_net_G_A.pth', 'iter_3000_net_G_A.pth',
+    }
+    state, total = _prepare_resume(opt, model, tmp_path, 2000, [])
+    assert state['optimizers'][0]['state'] and total == 4000 and opt.epoch_count == 3
+    opt.epoch = '1'
+    state, total = _prepare_resume(opt, model, tmp_path, 2000, [])
+    assert state is None and total == 2000 and opt.epoch_count == 2
+
+
 def test_weight_save_skips_all_training_state_and_ignores_existing_state_on_resume(tmp_path):
     net = torch.nn.Linear(2, 2)
     opt = SimpleNamespace(weights_only=True, epoch='2', load_iter=0, epoch_count=1)

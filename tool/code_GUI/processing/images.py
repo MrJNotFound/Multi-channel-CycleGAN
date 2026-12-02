@@ -46,6 +46,33 @@ def fit_preview(image, max_size=800, *, interpolation=cv2.INTER_AREA):
     return cv2.resize(image, dimensions, interpolation=interpolation) if scale < 1 else image
 
 
+def read_preview_image(path, max_size=1024):
+    """Return a thumbnail and its (vertical, horizontal) scale from the source."""
+    if Path(path).suffix.lower() in ('.jpg', '.jpeg', '.jpe'):
+        from PIL.JpegImagePlugin import JpegImageFile
+
+        try:
+            with JpegImageFile(path) as jpeg:
+                width, height = jpeg.size
+                if max(width, height) > max_size and jpeg.mode in ('L', 'RGB'):
+                    dimensions, _ = preview_geometry((height, width), max_size)
+                    # Reduce JPEGs during decoding, before allocating the pixel array.
+                    jpeg.draft(jpeg.mode, dimensions)
+                    thumbnail = cv2.resize(np.asarray(jpeg), dimensions, interpolation=cv2.INTER_AREA)
+                    if jpeg.mode == 'RGB':
+                        thumbnail = cv2.cvtColor(thumbnail, cv2.COLOR_RGB2BGR)
+                    return thumbnail, (dimensions[1] / height, dimensions[0] / width)
+        except (OSError, SyntaxError, ValueError):
+            pass  # Try the standard reader for mislabeled or unsupported JPEGs.
+
+    image = read_image(path)
+    if image is None:
+        return None
+    height, width = image.shape[:2]
+    thumbnail = fit_preview(image, max_size)
+    return thumbnail, (thumbnail.shape[0] / height, thumbnail.shape[1] / width)
+
+
 def rotate_image(
     img,
     angle=0,

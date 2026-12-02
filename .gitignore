@@ -5,6 +5,8 @@
 !/LICENSE
 !/README.md
 !/launch_gui.py
+!/launch_queue_monitor.py
+!/launch_segmentation_gui.py
 !/models/
 !/data/
 !/options/
@@ -40,6 +42,7 @@
 /training/*
 !/training/__init__.py
 !/training/train.py
+!/training/train_tissue.py
 !/training/experiment_queue.py
 !/training/loss_ablation_queue.py
 !/training/state.py
@@ -47,6 +50,8 @@
 /inference/*
 !/inference/__init__.py
 !/inference/infer.py
+!/inference/tiled.py
+!/inference/tissue.py
 !/inference/stitch_queue.py
 
 # Public usage/architecture docs only; manuscript/submission notes stay local.
