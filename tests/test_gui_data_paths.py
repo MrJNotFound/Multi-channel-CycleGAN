@@ -49,6 +49,29 @@ def test_gui_commands_load_the_layout_under_one_root(tmp_path, task, model, mode
         assert sample["A"][0].mean() < sample["A"][1].mean()
 
 
+def test_crop_ignores_load_size_and_reads_the_aligned_pair_without_resizing(tmp_path):
+    model, mode = "pix2pix_single_none_base", "aligned"
+    values = default_values("train", model, mode)
+    values.update(dataroot=str(tmp_path), name="native_crop", preprocess="crop", load_size="", crop_size=320)
+    (tmp_path / "train").mkdir()
+    Image.new("RGB", (800, 400)).save(tmp_path / "train" / "pair.png")
+
+    assert validate_configuration("train", model, mode, "fresh", values).valid
+    command = build_command("train", model, mode, values)
+    assert "--load_size" not in command
+    with patch.object(sys, "argv", command[1:]):
+        opt = TrainOptions().gather_options()
+    assert opt.load_size < opt.crop_size
+    dataset = find_dataset_using_name(mode)(opt)
+    with patch.object(Image.Image, "resize", side_effect=AssertionError("crop must use native pixels")):
+        sample = dataset[0]
+    assert sample["A"].shape[-2:] == sample["B"].shape[-2:] == (320, 320)
+
+    values.update(preprocess="resize_and_crop", load_size=256)
+    report = validate_configuration("train", model, mode, "fresh", values)
+    assert any("载入尺寸不能小于裁剪尺寸" in error for error in report.errors)
+
+
 def test_restore_compatible_or_custom_per_folder_selections(tmp_path):
     old = {"source_dir": str(tmp_path / "trainA"), "target_dir": str(tmp_path / "trainB")}
     assert restore_directory_options("train", "unaligned", old) == {"dataroot": str(tmp_path)}

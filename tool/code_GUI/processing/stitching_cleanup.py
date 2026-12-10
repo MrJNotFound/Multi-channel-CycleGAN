@@ -7,6 +7,8 @@ import cv2
 import numpy as np
 from scipy import ndimage
 
+from .row_brightness import row_brightness_offsets
+
 
 _BLOCK = 768
 _GAP_HALO = 64
@@ -95,6 +97,7 @@ def _fill_uncovered(image, coverage):
 def stitch_with_cleanup(
     images, grid_shape, overlap_w, overlap_h, black_threshold,
     direction_width, direction_height, coverage_masks, fill_gaps, blend_overlaps,
+    *, equalize_rows=False,
 ):
     rows, cols = grid_shape
     first = images[0]
@@ -123,16 +126,17 @@ def stitch_with_cleanup(
     out_h, out_w = height + (rows - 1) * step_y, width + (cols - 1) * step_x
     result = np.zeros((out_h, out_w, channels), dtype=first.dtype)
     coverage = np.zeros((out_h, out_w), dtype=bool) if fill_gaps and any(m is not None for m in masks) else None
+    working_dtype = np.float32 if first.dtype.itemsize <= 2 else np.float64
+    offsets = row_brightness_offsets(tiles, masks, rows, cols, overlap_h, black_threshold) if equalize_rows else np.zeros(rows)
     if blend_overlaps:
-        blend_dtype = np.float32 if first.dtype.itemsize <= 2 else np.float64
         weights_y = [_feather(height, overlap_h, row, rows) for row in range(rows)]
         weights_x = [_feather(width, overlap_w, col, cols) for col in range(cols)]
 
     for y0, y1, x0, x1 in _blocks(out_h, out_w):
         block = result[y0:y1, x0:x1]
         if blend_overlaps:
-            total = np.zeros(block.shape, dtype=blend_dtype)
-            weight = np.zeros(block.shape[:2], dtype=blend_dtype)
+            total = np.zeros(block.shape, dtype=working_dtype)
+            weight = np.zeros(block.shape[:2], dtype=working_dtype)
         else:
             covered = np.zeros(block.shape[:2], dtype=bool)
 
@@ -147,18 +151,24 @@ def stitch_with_cleanup(
             dst = np.s_[top - y0:bottom - y0, left - x0:right - x0]
             pixels = tiles[index][src]
             valid = None if masks[index] is None else masks[index][src].astype(bool)
+            corrected = pixels
+            if offsets[row]:
+                corrected = pixels.astype(working_dtype)
+                corrected[..., :min(3, channels)] += offsets[row]
             if blend_overlaps:
                 feather = weights_y[row][src[0], None] * weights_x[col][src[1]]
                 if valid is not None:
                     feather *= valid
-                    pixels = np.where(valid[..., None], pixels, 0)
-                total[dst] += pixels.astype(blend_dtype, copy=False) * feather[..., None]
+                    corrected = np.where(valid[..., None], corrected, 0)
+                total[dst] += corrected.astype(working_dtype, copy=False) * feather[..., None]
                 weight[dst] += feather
             else:
                 use = ~covered[dst] | np.any(pixels >= black_threshold, axis=2)
                 if valid is not None:
                     use &= valid
-                np.copyto(block[dst], pixels, where=use[..., None])
+                if corrected is not pixels:
+                    corrected = _cast_pixels(corrected, first.dtype)
+                np.copyto(block[dst], corrected, where=use[..., None])
                 covered[dst] |= use
 
         if blend_overlaps:

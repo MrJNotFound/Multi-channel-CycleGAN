@@ -39,6 +39,7 @@ from gui.launcher import (  # noqa: E402
     option_label,
     option_specs,
     output_directory,
+    preprocess_size_fields,
     quote_command,
     recommended_dataset_for,
     restore_directory_options,
@@ -54,6 +55,12 @@ from models.registry import (
 LABEL_INPUT = "标签输入"
 SEMANTIC_FIELDS = ("lambda_sem_A", "teacher_B", "lambda_sem_B", "teacher_A", "semantic_downsample")
 SPLIT_FIELDS = ("source_split", "target_split")
+
+
+def update_preprocess_editors(editors: dict[str, ttk.Widget], mode: str) -> None:
+    active = preprocess_size_fields(mode)
+    for field, editor in editors.items():
+        editor.state(("!disabled",) if field in active else ("disabled",))
 
 
 C = {
@@ -114,6 +121,7 @@ class AdvancedDialog(tk.Toplevel):
         self.grab_set()
         self.working = dict(owner.values)
         self.variables: dict[str, tk.Variable] = {}
+        self.size_editors: dict[str, ttk.Widget] = {}
         self.search_var = tk.StringVar()
         self.changed_only_var = tk.BooleanVar(value=False)
 
@@ -169,6 +177,7 @@ class AdvancedDialog(tk.Toplevel):
             for child in page.content.winfo_children():
                 child.destroy()
         self.variables = {}
+        self.size_editors = {}
         search = self.search_var.get().strip().lower()
         counts = {section: 0 for section in SECTION_ORDER}
         for spec in self.owner.specs:
@@ -183,15 +192,18 @@ class AdvancedDialog(tk.Toplevel):
                 spec.dest, self.working.get(spec.dest, spec.default)
             ):
                 continue
-            variable = self.owner.create_editor(
+            variable, widget = self.owner.create_editor(
                 self.pages[spec.section].content,
                 spec,
                 self.working.get(spec.dest, spec.default),
                 compact=False,
-                on_change=lambda: None,
+                on_change=self._update_preprocess_editors if spec.dest == "preprocess" else lambda: None,
             )
             self.variables[spec.dest] = variable
+            if spec.dest in ("load_size", "crop_size"):
+                self.size_editors[spec.dest] = widget
             counts[spec.section] += 1
+        self._update_preprocess_editors()
         for index, section in enumerate(SECTION_ORDER):
             self.notebook.tab(index, text=f"{section} · {counts[section]}")
             if counts[section] == 0:
@@ -200,6 +212,11 @@ class AdvancedDialog(tk.Toplevel):
                     text="没有匹配的参数",
                     style="MutedSurface.TLabel",
                 ).pack(pady=28)
+
+    def _update_preprocess_editors(self) -> None:
+        selected = self.variables.get("preprocess")
+        mode = selected.get() if selected is not None else self.working.get("preprocess", "")
+        update_preprocess_editors(self.size_editors, mode)
 
     def _reset(self) -> None:
         self.working = dict(self.owner.baseline_values)
@@ -248,6 +265,7 @@ class ControlCenter(tk.Tk):
         self.specs = []
         self.spec_by_dest = {}
         self.field_vars: dict[str, tk.Variable] = {}
+        self.size_editors: dict[str, ttk.Widget] = {}
         self.method_expanded = False
         self._refresh_timer: str | None = None
 
@@ -757,6 +775,7 @@ class ControlCenter(tk.Tk):
         if capture:
             self.capture_fields()
         self.field_vars = {}
+        self.size_editors = {}
         self.version_var.set(str(self.values.get("spif_version", "v2")))
         for body in (self.essential_body, self.common_body, self.method_body):
             for child in body.winfo_children():
@@ -801,23 +820,31 @@ class ControlCenter(tk.Tk):
             self._populate(self.method_body, featured)
         else:
             self.method_body.pack_forget()
+        update_preprocess_editors(self.size_editors, self.values.get("preprocess", ""))
         self.update_advanced_count()
 
     def _populate(self, parent: ttk.Frame, destinations) -> None:
+        callbacks = {
+            "tiled_inference": self.on_slide_mode_changed,
+            "use_slide_mask": self.on_slide_mode_changed,
+            "preprocess": self.on_preprocess_changed,
+        }
         for dest in destinations:
             if dest == "spif_version":
                 continue
             spec = self.spec_by_dest.get(dest)
             if not spec or dest in self.field_vars:
                 continue
-            variable = self.create_editor(
+            variable, widget = self.create_editor(
                 parent,
                 spec,
                 self.values.get(dest, spec.default),
                 compact=True,
-                on_change=self.on_slide_mode_changed if dest in ("tiled_inference", "use_slide_mask") else self.on_field_changed,
+                on_change=callbacks.get(dest, self.on_field_changed),
             )
             self.field_vars[dest] = variable
+            if dest in ("load_size", "crop_size"):
+                self.size_editors[dest] = widget
 
     def create_editor(
         self,
@@ -826,7 +853,7 @@ class ControlCenter(tk.Tk):
         value: Any,
         compact: bool,
         on_change: Callable[[], None],
-    ) -> tk.Variable:
+    ) -> tuple[tk.Variable, ttk.Widget]:
         row = ttk.Frame(parent, style="Surface.TFrame", padding=(3, 5))
         row.pack(fill="x")
         row.columnconfigure(1, weight=1)
@@ -894,7 +921,7 @@ class ControlCenter(tk.Tk):
         widget.bind("<Enter>", lambda _event, text=help_text: self.help_var.set(text))
         widget.bind("<FocusIn>", lambda _event, text=help_text: self.help_var.set(text))
         variable.trace_add("write", lambda *_args: on_change())
-        return variable
+        return variable, widget
 
     def choose_directory(self, variable: tk.StringVar) -> None:
         current = Path(variable.get().strip() or ROOT)
@@ -911,6 +938,10 @@ class ControlCenter(tk.Tk):
             variable.set(selected)
 
     def on_field_changed(self) -> None:
+        self.schedule_refresh()
+
+    def on_preprocess_changed(self) -> None:
+        update_preprocess_editors(self.size_editors, self.field_vars["preprocess"].get())
         self.schedule_refresh()
 
     def on_slide_mode_changed(self) -> None:

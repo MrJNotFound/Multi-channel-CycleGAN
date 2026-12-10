@@ -1,4 +1,3 @@
-from pathlib import Path
 import time
 
 import numpy as np
@@ -6,13 +5,11 @@ import pytest
 
 
 @pytest.fixture
-def toolmark_module(monkeypatch):
+def toolmark_module():
     pytest.importorskip("scipy")
-    tool = Path(__file__).resolve().parents[1] / "tool"
-    monkeypatch.syspath_prepend(str(tool / "large-image-tool" / "src"))
-    from tool.code_GUI.processing import large_image_backend
+    from tool.code_GUI.processing import toolmarks
 
-    return large_image_backend
+    return toolmarks
 
 
 def stripe_image():
@@ -22,28 +19,72 @@ def stripe_image():
     return image, clean
 
 
-def test_directional_filter_reuses_backend_and_preserves_alpha(toolmark_module):
-    from large_image_tool.models import MarkFilterSettings, ToolMarkMethod
-    from large_image_tool.toolmarks import remove_tool_marks
-
+def test_directional_filter_suppresses_stripes_and_preserves_alpha(toolmark_module):
     image, clean = stripe_image()
     alpha = np.tile(np.arange(image.shape[1], dtype=np.uint8), (image.shape[0], 1))
     bgra = np.stack((image + 5, image, image - 10, alpha), axis=2)
     settings = dict(strength=0.9, auto_orientation=True, directional_kernel=51)
     actual, report = toolmark_module.directional_median(bgra, settings)
-    expected, _ = remove_tool_marks(
-        bgra[..., [2, 1, 0]], MarkFilterSettings(
-            method=ToolMarkMethod.DIRECTIONAL_1D.value, auto_period=False, **settings,
-        ),
-    )
-    assert report.method == ToolMarkMethod.DIRECTIONAL_1D.value and report.applied
+    assert report.applied
     assert abs(report.orientation_deg) < 1
-    np.testing.assert_array_equal(actual[..., :3], expected[..., ::-1])
     np.testing.assert_array_equal(actual[..., 3], alpha)
     center = np.s_[:, 20:-20]
     before = np.mean((image[center] - clean[center]) ** 2)
     after = np.mean((actual[..., 1][center] - clean[center]) ** 2)
     assert after < before * 0.15
+
+
+@pytest.mark.parametrize("bit_depth", [8, 16])
+def test_detector_receives_clahe_enhanced_pixels(toolmark_module, bit_depth, monkeypatch):
+    cv2 = pytest.importorskip("cv2")
+    from tool.code_GUI.processing.preprocessing import PreprocessingOptions, process_image
+
+    image, _ = stripe_image()
+    source = image if bit_depth == 8 else image.astype(np.uint16) * 257
+    expected = cv2.createCLAHE(4, (5, 5)).apply(image)
+    assert not np.array_equal(image, expected)
+    detect = toolmark_module.detect_orientation
+    seen = []
+
+    def observe(gray):
+        seen.append(gray.copy())
+        return detect(gray)
+
+    monkeypatch.setattr(toolmark_module, "detect_orientation", observe)
+    result, report = process_image(source, PreprocessingOptions(4, (5, 5), {}))
+    assert len(seen) == 1
+    np.testing.assert_array_equal(seen[0], expected)
+    assert report.applied
+    assert abs(report.orientation_deg) < 1
+    assert not np.array_equal(result, expected)
+
+
+def test_full_spectrum_finds_repeated_stripes_despite_a_stronger_crossing_crack(toolmark_module):
+    from scipy import ndimage
+    from tool.code_GUI.processing.preprocessing import PreprocessingOptions, enhance_image, process_image
+
+    rng = np.random.default_rng(81)
+    y, x = np.mgrid[:768, :432]
+    coarse = ndimage.gaussian_filter(rng.normal(size=x.shape), 10)
+    finer = ndimage.gaussian_filter(rng.normal(size=x.shape), 2.5)
+    texture = 130 + 18 * coarse / coarse.std() + 11 * finer / finer.std() + rng.normal(0, 8, x.shape)
+    crack = -37 * np.exp(-0.5 * ((0.8 * x + 0.6 * y - 310) / 1.5) ** 2)
+    stripe = np.sin(2 * np.pi * (0.6 * x - 0.8 * y) / 27)
+    options = PreprocessingOptions(8, (5, 5), {})
+    crack_only = np.clip(np.rint(texture + crack), 0, 255).astype(np.uint8)
+    source = np.clip(np.rint(texture + crack + 5 * stripe), 0, 255).astype(np.uint8)
+
+    clean_result, clean_report = process_image(crack_only, options)
+    assert not clean_report.applied
+    np.testing.assert_array_equal(clean_result, enhance_image(crack_only, 8, (5, 5)))
+
+    result, report = process_image(source, options)
+    assert report.applied
+    assert report.orientation_deg == pytest.approx(-53.13, abs=2)
+    enhanced = enhance_image(source, 8, (5, 5))
+    before = abs(np.mean((enhanced - enhanced.mean()) * stripe))
+    after = abs(np.mean((result - result.mean()) * stripe))
+    assert after < before * 0.6
 
 
 def test_directional_option_routes_preview_and_both_saves(toolmark_module, tmp_path, monkeypatch):

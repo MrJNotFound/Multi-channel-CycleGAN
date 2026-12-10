@@ -1,8 +1,9 @@
-"""One desktop window for training and inspecting tissue segmentation models."""
+"""One desktop window for annotating, training and inspecting tissue segmentation."""
 
 import tkinter as tk
 from tkinter import messagebox, ttk
 
+from gui.segmentation_annotator import SegmentationAnnotator
 from gui.segmentation_trainer import SegmentationTrainer
 from gui.segmentation_viewer import SegmentationViewer
 
@@ -19,11 +20,15 @@ class SegmentationApp:
         self.tabs.pack(fill="both", expand=True)
         self.train_tab = ttk.Frame(self.tabs)
         self.viewer_tab = ttk.Frame(self.tabs)
+        self.annotation_tab = ttk.Frame(self.tabs)
         self.tabs.add(self.train_tab, text="分割训练")
         self.tabs.add(self.viewer_tab, text="分割检验")
+        self.tabs.add(self.annotation_tab, text="数据标注")
         self.viewer = SegmentationViewer(self.viewer_tab)
         self.trainer = SegmentationTrainer(self.train_tab, inspect_checkpoint=self.inspect_checkpoint)
-        self.tabs.select({"train": self.train_tab, "viewer": self.viewer_tab}[initial_tab])
+        self.annotator = SegmentationAnnotator(self.annotation_tab)
+        self.tabs.select({"train": self.train_tab, "viewer": self.viewer_tab,
+                          "annotation": self.annotation_tab}[initial_tab])
         root.protocol("WM_DELETE_WINDOW", self.close)
 
     def inspect_checkpoint(self, path):
@@ -35,6 +40,8 @@ class SegmentationApp:
 
     def close(self):
         if self.closing:
+            return
+        if not self.annotator.confirm_discard():
             return
         trainer = self.trainer
         if trainer.process is not None and trainer.process.poll() is None and not trainer.stopping:
@@ -51,6 +58,7 @@ class SegmentationApp:
         if self.trainer.process is not None or self.viewer.busy:
             self.root.after(80, self.finish_close)
         else:
+            self.annotator.close()
             self.root.destroy()
 
 

@@ -42,9 +42,11 @@ $previousTeachers = 'checkpoints\bone_tissue_20261120'
 foreach ($domain in 'block_face','HE') {
   .\.venv\Scripts\python.exe training\train_tissue.py --domain $domain --root "datasets\segmentation\$domain" `
     --init "$previousTeachers\$domain\best.pth" --output "checkpoints\bone_tissue_repeat\$domain" `
-    --sampling native_crop --epochs 15 --size 256 --batch 16 --lr 0.0002 --seed 217
+    --sampling native_crop --epochs 15 --size 256 --batch 16 --lr 0.0002 --seed 217 --photo_prob 0
 }
 ```
+
+上例用 `--photo_prob 0` 复现原训练的增强设置。新训练默认每个图块有 75% 的概率使用光照增强，亮度最多偏移 24 个灰度级（8 位），对比度和 Gamma 分别在 0.85–1.15 之间取值，H&E 额外将饱和度乘以 0.90–1.10 的随机因子。可在「分割训练 → 训练图块光照增强」调整。验证和推理均使用原始光照。
 
 ## 四个组成元素
 

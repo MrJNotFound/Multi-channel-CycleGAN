@@ -3,6 +3,8 @@
 Accept integer label arrays or paths in increasing Z order. Return the original
 three objects and history tuple format; only bounded gaps enter the histories.
 """
+from bisect import bisect_left
+from collections import defaultdict
 from itertools import zip_longest
 from numbers import Integral
 from os import PathLike
@@ -192,27 +194,46 @@ def confirmed_label_volume(label_planes, confirmed_tracks, *, first_z=0):
     """Render accepted masks and bounded history gaps as in the original napari demo."""
     dtype = np.uint16 if all(t.id < 65535 for t in confirmed_tracks) else np.uint32
     volume = np.zeros((len(label_planes), *label_planes[0].shape), dtype=dtype)
+    observations = defaultdict(dict)
+    usable = defaultdict(list)
+    for track in confirmed_tracks:
+        for z, label in track.matched_labels.items():
+            observations[z][label] = track.id + 1
+
+    # Rasterize measured labels in acquisition order, including sparse source IDs.
+    for k, raw in enumerate(label_planes):
+        z = first_z + k
+        values, inverse, counts = np.unique(raw, return_inverse=True, return_counts=True)
+        lut = np.zeros(len(values), dtype=dtype)
+        for index, label in enumerate(values):
+            instance = observations[z].get(int(label))
+            if instance is not None and counts[index] > 10:
+                lut[index] = instance
+                usable[instance].append(z)
+        volume[k] = lut[inverse.reshape(raw.shape)]
+
+    # Fill only previously unoccupied pixels, in the original track order.
+    gaps = defaultdict(list)
     for track in confirmed_tracks:
         instance = track.id + 1
-        masks = {}
-        for z, original_id in sorted(track.matched_labels.items()):
-            mask = label_planes[z - first_z] == original_id
-            if mask.sum() > 10:
-                masks[z] = mask
-                volume[z - first_z][mask] = instance
+        anchors = usable[instance]
         for z, _, _, _, status in track.history:
             if status != 'interpolated':
                 continue
-            before = max((k for k in masks if k < z), default=None)
-            after = min((k for k in masks if k > z), default=None)
-            if before is None or after is None:
-                continue
-            left, right = masks[before], masks[after]
+            next_anchor = bisect_left(anchors, z)
+            if 0 < next_anchor < len(anchors):
+                before, after = anchors[next_anchor - 1], anchors[next_anchor]
+                gaps[z].append((instance, before, track.matched_labels[before],
+                                after, track.matched_labels[after]))
+    for z in sorted(gaps):
+        plane = volume[z - first_z]
+        for instance, before, left_label, after, right_label in gaps[z]:
+            left = label_planes[before - first_z] == left_label
+            right = label_planes[after - first_z] == right_label
             delta = np.argwhere(left).mean(axis=0) - np.argwhere(right).mean(axis=0)
             aligned = np.roll(right, np.rint(delta).astype(int), axis=(0, 1))
             w = (z - before) / (after - before)
             blend = (1 - w) * left + w * aligned
-            plane = volume[z - first_z]
             plane[(blend > 0.45) & (plane == 0)] = instance
     return volume
 
@@ -223,7 +244,7 @@ def track_glomeruli(label_image_paths, max_missing=3, confirm_thresh=3, cost_gat
                     mahalanobis_gate=9.21, iou_weight=1.0,
                     candidate_max_missing=1, min_area=15.0,
                     position_noise=2.0, area_noise_ratio=0.15,
-                    slice_indices=None, read_error='raise'):
+                    slice_indices=None, read_error='raise', on_section=None):
     """Associate serial-section instances without modifying the input masks.
 
     Accept paths, arrays, or streams of either; None means an unavailable slice.
@@ -239,6 +260,10 @@ def track_glomeruli(label_image_paths, max_missing=3, confirm_thresh=3, cost_gat
     Histories contain raw matched measurements and linear interpolation ONLY
     inside reconnected gaps. Terminal predictions are discarded. matched_labels
     records the exact detection correspondence; no mask interpolation is done.
+
+    Optional on_section(z, assignments) receives a fresh dictionary mapping
+    each observed label to (one-based output ID, confirmed at this section).
+    It runs before the next input is requested.
 
     Returns (confirmed_tracks, unconfirmed_tracks, events). Unconfirmed does NOT
     establish false positivity. 'split'/'merge' are geometric hypotheses.
@@ -377,6 +402,9 @@ def track_glomeruli(label_image_paths, max_missing=3, confirm_thresh=3, cost_gat
                 track.is_candidate = False
                 events.append({'type': 'confirmed', 'z': z, 'track_id': track.id})
         active = [track for track in active if track.active]
+        if on_section is not None:
+            on_section(z, {t.matched_labels[z]: (t.id + 1, not t.is_candidate)
+                           for t in active if t.last_seen == z})
 
     sentinel = object()
     frames = (enumerate(label_image_paths) if slice_indices is None else

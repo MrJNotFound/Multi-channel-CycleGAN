@@ -1,10 +1,79 @@
 import importlib
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
 
 import numpy as np
 import pytest
 
 
 cv2 = pytest.importorskip("cv2")
+
+
+def test_copied_gui_launches_and_processes_without_sibling_tools(tmp_path):
+    pytest.importorskip("PyQt6.QtWidgets")
+    pytest.importorskip("scipy")
+    pytest.importorskip("skimage")
+    source = Path(__file__).resolve().parents[1] / "tool" / "code_GUI"
+    copied = tmp_path / "Tomography GUI"
+    shutil.copytree(source, copied, ignore=shutil.ignore_patterns("__pycache__", ".venv"))
+    check = r'''
+import importlib
+import pathlib
+import runpy
+import sys
+
+import numpy as np
+from PIL import Image
+from PyQt6.QtWidgets import QApplication
+
+# Reject sibling imports even if they are installed in the test interpreter.
+class BlockRepositoryTools:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split('.')[0] in {'tool', 'large_image_tool'}:
+            raise ImportError(fullname)
+
+sys.meta_path.insert(0, BlockRepositoryTools())
+package = pathlib.Path.cwd().name
+
+def check_window():
+    app = QApplication.instance()
+    window, = app.topLevelWidgets()
+    for index in range(4):
+        window._switch_page(index)
+        assert index in window._loaded_pages, window._unavailable_page.text()
+    assert all(not button.icon().isNull() for button in window.btns)
+
+    pre = importlib.import_module(f'{package}.processing.preprocessing')
+    y, x = np.mgrid[:160, :240]
+    stripe = np.uint8(np.rint(128 + 24 * np.cos(x * 2 * np.pi / 18)))
+    _, report = pre.process_image(stripe, pre.PreprocessingOptions(2, (8, 8), {}))
+    assert report.applied and abs(report.orientation_deg) < 1
+
+    estimator = importlib.import_module(f'{package}.processing.stitching_estimation')
+    data = np.random.default_rng(42).integers(0, 256, (172, 222), dtype=np.uint8)
+    paths = []
+    for top in (0, 76):
+        for left in (0, 102):
+            path = pathlib.Path(f'tile_{len(paths)}.png')
+            Image.fromarray(data[top:top + 96, left:left + 120]).save(path)
+            paths.append(path)
+    result = estimator.estimate_stitching_parameters(paths, 2, 2, '\u5411\u5de6', '\u5411\u4e0b')
+    assert result == dict(overlap_width=18, overlap_height=20, angle=0, sample_pairs=4), result
+    window.close()
+    return 0
+
+QApplication.exec = staticmethod(check_window)
+runpy.run_path('GUI_3D_tomography.py', run_name='__main__')
+'''
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", check], cwd=copied,
+        env={**os.environ, "QT_QPA_PLATFORM": "offscreen"},
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=25,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_optional_3d_dependency_does_not_block_other_pages(tmp_path, monkeypatch):

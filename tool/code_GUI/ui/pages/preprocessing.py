@@ -7,7 +7,7 @@ from PyQt6.QtCore import QCoreApplication, Qt, QTimer
 from PyQt6.QtWidgets import (
     QWidget, QHBoxLayout, QVBoxLayout, QLabel,
     QPushButton, QFileDialog, QSlider, QCheckBox, QSpinBox, QGroupBox, QListWidget,
-    QProgressBar, QDoubleSpinBox, QFormLayout,
+    QProgressBar, QDoubleSpinBox, QFormLayout, QComboBox,
 )
 
 from ...processing.images import read_preview_image
@@ -83,6 +83,12 @@ class PreprocessingPage(QWidget):
         # CLAHE增强
         clahe_group = QGroupBox("CLAHE 增强")
         cg_layout = QVBoxLayout()
+        self.cmb_clahe_mode = QComboBox()
+        self.cmb_clahe_mode.addItem("HSV（S、V 通道）", "hsv_sv")
+        self.cmb_clahe_mode.addItem("RGB（逐通道）", "bgr")
+        self.cmb_clahe_mode.currentIndexChanged.connect(self._on_param_changed)
+        cg_layout.addWidget(QLabel("彩色图像模式"))
+        cg_layout.addWidget(self.cmb_clahe_mode)
         self.sld_clip = QSlider(Qt.Orientation.Horizontal)
         self.sld_clip.setRange(1, 30)
         self.sld_clip.setValue(8)
@@ -254,6 +260,7 @@ class PreprocessingPage(QWidget):
             clip=self.sld_clip.value(),
             tile=(self.sp_tile_x.value(), self.sp_tile_y.value()),
             toolmarks=toolmarks,
+            clahe_mode=self.cmb_clahe_mode.currentData(),
         )
 
     @staticmethod

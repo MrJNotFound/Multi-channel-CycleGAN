@@ -4,8 +4,9 @@ from pathlib import Path
 import sys
 
 if not __package__:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    __package__ = "tool.code_GUI"
+    package_dir = Path(__file__).resolve().parent
+    sys.path.insert(0, str(package_dir.parent))
+    __package__ = package_dir.name
 
 from .ui.main_window import MainWindow, main
 

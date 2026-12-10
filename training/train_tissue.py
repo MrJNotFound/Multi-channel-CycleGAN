@@ -61,6 +61,28 @@ def crop_pair(pixels, labels, size, rng):
             labels[top:top + size, left:left + size])
 
 
+def augment_intensity(images, opt, generator):
+    """Perturb each selected [0, 1] patch before expanding grayscale to RGB."""
+    if opt.photo_prob == 0:
+        return images
+    draws = torch.rand((5, len(images), 1, 1, 1), generator=generator, device=images.device)
+    selected = draws[0] < opt.photo_prob
+    brightness, contrast, gamma, saturation = draws[1:] * 2 - 1
+    result = images
+    if opt.gamma_delta:
+        result = result.pow(1 + gamma * opt.gamma_delta)
+    if result.shape[1] == 3 and opt.saturation_delta:
+        weights = result.new_tensor([0.299, 0.587, 0.114]).view(1, 3, 1, 1)
+        gray = (result * weights).sum(dim=1, keepdim=True)
+        result = result + (result - gray) * (saturation * opt.saturation_delta)
+    if opt.contrast_delta:
+        mean = result.mean(dim=(1, 2, 3), keepdim=True)
+        result = result + (result - mean) * (contrast * opt.contrast_delta)
+    if opt.brightness_delta:
+        result = result + brightness * (opt.brightness_delta / 255)
+    return torch.where(selected, result.clamp(0, 1), images)
+
+
 def run(opt):
     validate_options(opt)
     if opt.device == 'cuda' and not torch.cuda.is_available():
@@ -68,8 +90,13 @@ def run(opt):
     device = torch.device(('cuda' if torch.cuda.is_available() else 'cpu') if opt.device == 'auto' else opt.device)
     torch.manual_seed(opt.seed)
     rng = random.Random(opt.seed)
+    photo_rng = torch.Generator(device=device).manual_seed(opt.seed)
     torch.set_num_threads(4)
     print(f'读取数据集 {opt.root}，域 {opt.domain}，采样 {opt.sampling}，设备 {device}', flush=True)
+    photo_settings = dict(photo_prob=opt.photo_prob, brightness_delta=opt.brightness_delta,
+                          contrast_delta=opt.contrast_delta, gamma_delta=opt.gamma_delta,
+                          saturation_delta=opt.saturation_delta if opt.domain == 'HE' else 0)
+    print(f'训练图块光照增强 {photo_settings}', flush=True)
     classes, names, pixels, labels = read_pairs(opt.root, opt.domain, opt.size, opt.sampling, opt.layout, opt.resize_size)
     order = list(range(len(names)))
     rng.shuffle(order)
@@ -109,13 +136,14 @@ def run(opt):
                 image, mask = crop_pair(image, mask, opt.size, crop_rng)
             views.append((image, mask))
         inputs, targets = zip(*views)
-        x = torch.stack(inputs).to(device).float().div_(255).expand(-1, 3, -1, -1)
+        x = torch.stack(inputs).to(device).float().div_(255)
         y = torch.stack(targets).to(device).long()
         if augment:
+            x = augment_intensity(x, opt, photo_rng)
             for axis in (-2, -1):
                 if rng.random() < .5:
                     x, y = x.flip([axis]), y.flip([axis])
-        return x.contiguous(memory_format=torch.channels_last), y
+        return x.expand(-1, 3, -1, -1).contiguous(memory_format=torch.channels_last), y
 
     print(f'{opt.domain}: {len(train_ids)} train / {len(val_ids)} patch validation on {device}', flush=True)
     for epoch in range(1, opt.epochs + 1):
@@ -160,7 +188,8 @@ def run(opt):
         if metric > best:
             best = metric
             state = dict(format='bone_deeplab_v1', domain=opt.domain, classes=classes,
-                         size=opt.size, sampling=opt.sampling, weights=net.state_dict(), validation=record)
+                         size=opt.size, sampling=opt.sampling, photometric_augmentation=photo_settings,
+                         weights=net.state_dict(), validation=record)
             if opt.sampling == 'resize_and_crop':
                 state['resize_size'] = opt.resize_size
             tmp = opt.output / 'best.tmp'

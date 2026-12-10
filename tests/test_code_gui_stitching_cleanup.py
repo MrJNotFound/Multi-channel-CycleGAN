@@ -50,6 +50,29 @@ def test_overlap_blends_linearly_and_keeps_original_pixels_outside_overlap(stitc
     np.testing.assert_array_equal(corrected, reversed_result)
 
 
+@pytest.mark.parametrize("blend", [False, True])
+def test_row_brightness_correction_recovers_scene_texture(stitching, blend):
+    rng = np.random.default_rng(20)
+    height, width, step_y, step_x = 72, 80, 54, 60
+    y, x = np.mgrid[:height + 2 * step_y, :width + step_x]
+    scene = np.stack((90 + x // 3 + y // 3, 110 + x // 3 + y // 4,
+                      100 + x // 4 + y // 3, np.full_like(x, 255)), axis=-1)
+    scene[..., :3] += rng.integers(-6, 7, size=scene.shape[:2])[..., None]
+    tiles = []
+    for row, bias in enumerate((0, 24, -24)):
+        for col in range(2):
+            tile = scene[row * step_y:row * step_y + height, col * step_x:col * step_x + width].copy()
+            tile[..., :3] += bias
+            tiles.append(tile.astype(np.uint8))
+    # Reverse the acquisition order in both directions, while keeping the
+    # same physical scene and alternating row brightness.
+    before = stitching(tiles, (3, 2), 20, 18, blend_overlaps=blend)
+    after = stitching(tiles[::-1], (3, 2), 20, 18, direction_width="向右", direction_height="向上",
+                      blend_overlaps=blend, equalize_rows=True)
+    assert np.mean(np.abs(before[..., :3].astype(float) - scene[..., :3])) > 9
+    np.testing.assert_array_equal(after, scene)
+
+
 def test_options_reach_preview_and_saved_image(stitching, tmp_path, monkeypatch):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     widgets = pytest.importorskip("PyQt6.QtWidgets")

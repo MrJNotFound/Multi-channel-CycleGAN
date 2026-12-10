@@ -1,38 +1,40 @@
 import math
 import os
-from pathlib import Path
 import threading
 import time
 
 import numpy as np
 import pytest
 from PIL import Image
-from tool.code_GUI.processing import large_image_backend as estimation
-
-
-ROOT = Path(__file__).resolve().parents[1]
-LARGE_IMAGE_SRC = ROOT / "tool" / "large-image-tool" / "src"
+from tool.code_GUI.processing import stitching_estimation as estimation
 
 
 @pytest.fixture
-def make_tiles(tmp_path, monkeypatch):
-    pytest.importorskip("scipy")
-    monkeypatch.syspath_prepend(str(LARGE_IMAGE_SRC))
-    from large_image_tool.models import GridGeometry, ScanPattern, StartCorner
-    from large_image_tool.synthetic import generate_turning_dataset
+def make_tiles(tmp_path):
+    ndimage = pytest.importorskip("scipy.ndimage")
 
     def generate(direction_width="向左", direction_height="向下", rotation=2.0):
-        corner = {
-            ("向左", "向下"): StartCorner.TOP_LEFT,
-            ("向右", "向下"): StartCorner.TOP_RIGHT,
-            ("向左", "向上"): StartCorner.BOTTOM_LEFT,
-            ("向右", "向上"): StartCorner.BOTTOM_RIGHT,
-        }[(direction_width, direction_height)]
         folder = tmp_path / f"图像_{direction_width}_{direction_height}_{rotation}"
-        generate_turning_dataset(
-            folder, 2, 3, (320, 240), GridGeometry(20.0, 15.0, rotation),
-            pattern=ScanPattern(start_corner=corner, snake=False), jitter_px=0, seed=12,
-        )
+        folder.mkdir()
+        rng = np.random.default_rng(12)
+        noise = ndimage.gaussian_filter(rng.normal(size=(580, 990)), 1.4)
+        base = Image.fromarray(np.clip(128 + 25 * noise / noise.std(), 0, 255).astype(np.uint8))
+        width, height = 320, 240
+        angle = math.radians(rotation)
+        cosine, sine = math.cos(angle), math.sin(angle)
+        cols = (0, 1, 2) if direction_width == "向左" else (2, 1, 0)
+        rows = (0, 1) if direction_height == "向下" else (1, 0)
+        index = 0
+        for row in rows:
+            for col in cols:
+                center_x = 60 + col * 256 + width / 2
+                center_y = 60 + row * 204 + height / 2
+                tile = base.transform((width, height), Image.Transform.AFFINE, (
+                    cosine, -sine, center_x - (cosine * width - sine * height) / 2,
+                    sine, cosine, center_y - (sine * width + cosine * height) / 2,
+                ), resample=Image.Resampling.BICUBIC)
+                tile.save(folder / f"{index:02}.png")
+                index += 1
         return [str(path) for path in sorted(folder.glob("*.png"))]
 
     return generate
@@ -41,7 +43,7 @@ def make_tiles(tmp_path, monkeypatch):
 @pytest.mark.parametrize("direction_width", ["向左", "向右"])
 @pytest.mark.parametrize("direction_height", ["向上", "向下"])
 @pytest.mark.parametrize("rotation", [-2.0, 0.0, 2.0])
-def test_reuses_estimator_with_existing_directions_and_canvas_units(
+def test_estimates_existing_directions_and_canvas_units(
     make_tiles, direction_width, direction_height, rotation
 ):
     paths = make_tiles(direction_width, direction_height, rotation)

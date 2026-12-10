@@ -24,10 +24,11 @@ class MosaicOptions:
     blend_overlaps: bool
     flat_field: bool = False
     flat_field_reference: str | tuple[str, ...] | None = None
+    equalize_rows: bool = False
 
     @property
     def track_coverage(self):
-        return self.fill_gaps or self.blend_overlaps
+        return self.fill_gaps or self.blend_overlaps or self.equalize_rows
 
 
 def prepare_tile(image, angle, scale, track_coverage):
@@ -90,7 +91,7 @@ def _join_along_axis(images, axis, overlap, threshold, append):
 def stitch_images_mosaic(
     images, grid_shape, overlap_width=60, overlap_height=60, black_threshold=10,
     direction_width="向左", direction_height="向下", *,
-    fill_gaps=False, blend_overlaps=False, coverage_masks=None,
+    fill_gaps=False, blend_overlaps=False, coverage_masks=None, equalize_rows=False,
 ):
     """Compose row-major tiles. Coverage masks mark valid pixels after rotation."""
     rows, cols = grid_shape
@@ -98,12 +99,13 @@ def stitch_images_mosaic(
         raise ValueError("图片数量必须与拼接行列数匹配。")
     if direction_width not in ("向左", "向右") or direction_height not in ("向上", "向下"):
         raise ValueError("无效的拼接朝向。")
-    if fill_gaps or blend_overlaps:
+    if fill_gaps or blend_overlaps or equalize_rows:
         from .stitching_cleanup import stitch_with_cleanup
 
         return stitch_with_cleanup(
             images, grid_shape, overlap_width, overlap_height, black_threshold,
             direction_width, direction_height, coverage_masks, fill_gaps, blend_overlaps,
+            equalize_rows=equalize_rows,
         )
     row_images = [
         _join_along_axis(images[start:start + cols], 1, overlap_width, black_threshold, direction_width == "向左")
@@ -144,6 +146,7 @@ def render_mosaic(images, options, *, scale=1.0, overlap_scale=None, flat_field=
         tiles, (options.rows, options.cols), overlap_w, overlap_h, options.black_threshold,
         options.direction_width, options.direction_height,
         fill_gaps=options.fill_gaps, blend_overlaps=options.blend_overlaps, coverage_masks=masks,
+        equalize_rows=options.equalize_rows,
     )
 
 

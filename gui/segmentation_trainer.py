@@ -52,7 +52,8 @@ class SegmentationTrainer:
         self.output_path = None
         self.controls = []
         defaults = build_parser()
-        keys = ("epochs", "batch", "lr", "seed", "val_fraction", "size", "resize_size")
+        keys = ("epochs", "batch", "lr", "seed", "val_fraction", "size", "resize_size",
+                "photo_prob", "brightness_delta", "contrast_delta", "gamma_delta", "saturation_delta")
         values = {key: str(defaults.get_default(key)) for key in keys}
         values.update(root="", output="", init="", domain=next(iter(DOMAINS)),
                       layout=next(iter(LAYOUTS)), sampling=next(iter(SAMPLING)), device=next(iter(DEVICES)))
@@ -61,7 +62,7 @@ class SegmentationTrainer:
         main = ttk.Frame(parent, padding=10)
         main.pack(expand=True, fill="both")
         main.columnconfigure(0, weight=1)
-        main.rowconfigure(4, weight=1)
+        main.rowconfigure(5, weight=1)
 
         data = ttk.LabelFrame(main, text="训练数据与权重", padding=(10, 5))
         data.grid(row=0, column=0, sticky="ew")
@@ -91,8 +92,18 @@ class SegmentationTrainer:
         self.geometry_hint = ttk.Label(geometry)
         self.geometry_hint.grid(row=1, column=0, columnspan=6, sticky="w", pady=(3, 0))
 
+        photo = ttk.LabelFrame(main, text="训练图块光照增强", padding=(10, 5))
+        photo.grid(row=2, column=0, sticky="ew", pady=(0, 6))
+        self.entry(photo, "应用概率 (0–1)", "photo_prob", 0, 0)
+        self.entry(photo, "亮度偏移 (±灰度级)", "brightness_delta", 0, 2)
+        self.entry(photo, "对比度幅度 (±)", "contrast_delta", 0, 4)
+        self.entry(photo, "Gamma 幅度 (±)", "gamma_delta", 1, 0)
+        _, self.saturation_entry = self.entry(photo, "H&E 饱和度幅度 (±)", "saturation_delta", 1, 2)
+        ttk.Label(photo, text="概率填 0 可关闭光照增强。亮度按 8 位灰度级偏移，其余参数以 1 为中心随机取值。").grid(
+            row=2, column=0, columnspan=6, sticky="w")
+
         hyper = ttk.LabelFrame(main, text="训练参数", padding=(10, 5))
-        hyper.grid(row=2, column=0, sticky="ew")
+        hyper.grid(row=3, column=0, sticky="ew")
         self.entry(hyper, "训练轮数", "epochs", 0, 0)
         self.entry(hyper, "批大小", "batch", 0, 2)
         self.entry(hyper, "学习率", "lr", 0, 4)
@@ -101,7 +112,7 @@ class SegmentationTrainer:
         self.choice(hyper, "设备", "device", DEVICES, 1, 4)
 
         bar = ttk.Frame(main)
-        bar.grid(row=3, column=0, sticky="ew", pady=8)
+        bar.grid(row=4, column=0, sticky="ew", pady=8)
         self.start_button = ttk.Button(bar, text="开始训练", command=self.start)
         self.start_button.pack(side="left")
         self.stop_button = ttk.Button(bar, text="停止训练", command=self.stop)
@@ -116,7 +127,7 @@ class SegmentationTrainer:
         self.progress = ttk.Progressbar(bar, length=140)
         self.progress.pack(side="right")
         self.log = ScrolledText(main, height=10, width=85, state="disabled", wrap="word")
-        self.log.grid(row=4, column=0, sticky="nsew")
+        self.log.grid(row=5, column=0, sticky="nsew")
         for key in ("layout", "domain", "sampling"):
             self.form[key].trace_add("write", self.refresh)
         self.refresh()
@@ -145,6 +156,8 @@ class SegmentationTrainer:
             can_inspect = not busy and self.output_path and (self.output_path / "best.pth").is_file()
             self.inspect_button.state(["!disabled"] if can_inspect else ["disabled"])
         form = self.form
+        if DOMAINS[form["domain"].get()] == "block_face":
+            self.saturation_entry.state(["disabled"])
         images, masks = pair_directories(Path(), DOMAINS[form["domain"].get()], LAYOUTS[form["layout"].get()])
         self.paths_hint.configure(text=f"根目录需包含   {images}/   {masks}/   label_map.json")
         mode = SAMPLING[form["sampling"].get()]
@@ -181,9 +194,13 @@ class SegmentationTrainer:
         options = Namespace(root=Path(fields["root"]).expanduser().resolve(), domain=domain, output=output,
                             layout=LAYOUTS[fields["layout"]], sampling=sampling, device=DEVICES[fields["device"]],
                             init=Path(fields["init"]).expanduser().resolve() if fields["init"] else None,
-                            resize_size=None)
+                            resize_size=None, saturation_delta=0)
         numeric = [("epochs", "训练轮数", int), ("batch", "批大小", int), ("size", "输入边长", int),
-                   ("lr", "学习率", float), ("val_fraction", "验证比例", float), ("seed", "随机种子", int)]
+                   ("lr", "学习率", float), ("val_fraction", "验证比例", float), ("seed", "随机种子", int),
+                   ("photo_prob", "光照增强概率", float), ("brightness_delta", "亮度偏移幅度", float),
+                   ("contrast_delta", "对比度幅度", float), ("gamma_delta", "Gamma 幅度", float)]
+        if domain == "HE":
+            numeric.append(("saturation_delta", "H&E 饱和度幅度", float))
         if sampling == "resize_and_crop":
             numeric.append(("resize_size", "裁剪前缩放边长", int))
         for key, label, convert in numeric:

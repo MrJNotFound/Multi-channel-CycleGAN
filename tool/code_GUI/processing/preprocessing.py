@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 
 from .images import read_image, write_image
-from .large_image_backend import directional_median
+from .toolmarks import directional_median, to_uint8
 
 
 @dataclass(frozen=True)
@@ -15,25 +15,27 @@ class PreprocessingOptions:
     clip: int
     tile: tuple[int, int]
     toolmarks: dict | None = None
+    clahe_mode: str = "hsv_sv"
 
 
 def enhance_image(
     img: np.ndarray,
     clahe_clip_limit: float = 8,
     clahe_tile_grid_size: tuple = (10, 10),
-    mode: str = "bgr"
+    mode: str = "hsv_sv"
 ):
     """
     对图像应用 CLAHE 增强，兼容灰度与彩色图像。
-    要求输入为 8-bit（uint8），灰度图保持单通道输出，彩色图按三个通道分别增强后再合并。
+    要求输入为 8-bit（uint8），灰度图保持单通道输出。
 
     参数:
     - img: 输入图像（np.ndarray），可为灰度 (H,W) 或 BGR 彩色 (H,W,3) 或 BGRA (H,W,4)
     - clahe_clip_limit: CLAHE 的 clipLimit 参数
     - clahe_tile_grid_size: CLAHE 的 tileGridSize 参数
     - mode:
-        "bgr"  : 彩色图对 B、G、R 三个通道分别应用 CLAHE（满足每通道增强需求）
-        "gray" : 强制按灰度增强（若彩色将转换为灰度后增强并返回灰度）
+        "hsv_sv": 对 HSV 的 S 和 V 通道应用 CLAHE，S 的 clipLimit 为 V 的一半
+        "bgr": 分别对 B、G、R 应用 CLAHE
+        "gray": 彩色图先转灰度再增强
 
     返回:
     - 增强后的图像（与输入通道数保持一致；"gray"模式返回灰度图）
@@ -45,42 +47,26 @@ def enhance_image(
     if img.dtype != np.uint8:
         return img
 
-    has_alpha = (img.ndim == 3 and img.shape[2] == 4)
     alpha = None
-    if has_alpha:
-        alpha = img[:, :, 3].copy()
+    if img.ndim == 3 and img.shape[2] == 4:
+        alpha = img[:, :, 3]
         img = img[:, :, :3]
 
-    # 灰度图
+    clahe = cv2.createCLAHE(clipLimit=clahe_clip_limit, tileGridSize=clahe_tile_grid_size)
     if img.ndim == 2:
-        clahe = cv2.createCLAHE(clipLimit=clahe_clip_limit, tileGridSize=clahe_tile_grid_size)
-        out = clahe.apply(img)
-        return out
-
-    # 彩色图 (BGR)
+        return clahe.apply(img)
     if mode == "gray":
-        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        clahe = cv2.createCLAHE(clipLimit=clahe_clip_limit, tileGridSize=clahe_tile_grid_size)
-        out = clahe.apply(gray)
-        return out
+        return clahe.apply(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY))
+    if mode == "bgr":
+        enhanced = cv2.merge([clahe.apply(channel) for channel in cv2.split(img)])
+    elif mode == "hsv_sv":
+        h, s, v = cv2.split(cv2.cvtColor(img, cv2.COLOR_BGR2HSV))
+        clahe_s = cv2.createCLAHE(clipLimit=clahe_clip_limit / 2, tileGridSize=clahe_tile_grid_size)
+        enhanced = cv2.cvtColor(cv2.merge((h, clahe_s.apply(s), clahe.apply(v))), cv2.COLOR_HSV2BGR)
+    else:
+        raise ValueError(f"未知的 CLAHE 模式：{mode}")
 
-    # HSV增强，只增强S和V
-    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-    h, s, v = cv2.split(hsv)
-
-    # CLAHE
-    clahe_v = cv2.createCLAHE(clipLimit=clahe_clip_limit, tileGridSize=clahe_tile_grid_size)
-    clahe_s = cv2.createCLAHE(clipLimit=clahe_clip_limit/2, tileGridSize=clahe_tile_grid_size)
-
-    v2 = clahe_v.apply(v)
-    s2 = clahe_s.apply(s)
-
-    hsv2 = cv2.merge((h, s2, v2))
-    bgr_eq = cv2.cvtColor(hsv2, cv2.COLOR_HSV2BGR)
-
-    if has_alpha:
-        bgr_eq = cv2.merge((bgr_eq, alpha))
-    return bgr_eq
+    return cv2.merge((enhanced, alpha)) if alpha is not None else enhanced
 
 
 def _as_uint8(image):
@@ -94,12 +80,13 @@ def _as_uint8(image):
 
 
 def process_image(source, options, *, preview_scale=None):
-    base = source
-    report = None
+    # CLAHE uses 8-bit input. Use the same conversion that the Median
+    # filter uses so higher-bit-depth inputs are enhanced before detection.
+    base = to_uint8(source) if options.toolmarks is not None else source
+    enhanced = enhance_image(base, options.clip, options.tile, mode=options.clahe_mode)
     if options.toolmarks is not None:
-        base, report = directional_median(source, options.toolmarks, preview_scale=preview_scale)
-    result = enhance_image(base, options.clip, options.tile, mode="bgr")
-    return _as_uint8(result), report
+        return directional_median(enhanced, options.toolmarks, preview_scale=preview_scale)
+    return _as_uint8(enhanced), None
 
 
 def export_images(paths, destination, options, *, single_file, progress, check_interrupted):

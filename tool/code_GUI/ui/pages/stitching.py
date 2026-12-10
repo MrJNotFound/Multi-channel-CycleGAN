@@ -11,7 +11,7 @@ from PyQt6.QtWidgets import (
 
 from ...processing.flat_field import load_flat_field
 from ...processing.images import fit_preview, read_image, write_image
-from ...processing.large_image_backend import estimate_stitching_parameters
+from ...processing.stitching_estimation import estimate_stitching_parameters
 from ...processing.stitching import MosaicOptions, export_mosaics, local_preview_indices, render_mosaic
 from ..tasks import TaskThread, stop_tasks
 from ..widgets import InteractiveImageLabel, show_info
@@ -169,6 +169,11 @@ class StitchingPage(QWidget):
         self.chk_blend_overlaps.setToolTip("对重叠区的图块像素做线性加权过渡。")
         self.chk_blend_overlaps.toggled.connect(self._on_any_param_changed)
         param_layout.addWidget(self.chk_blend_overlaps)
+
+        self.chk_equalize_rows = QCheckBox("行间亮度校正")
+        self.chk_equalize_rows.setToolTip("根据上下行垂直重叠区的对应像素估计亮度差。先确认拼接对齐，再勾选此项。")
+        self.chk_equalize_rows.toggled.connect(self._on_any_param_changed)
+        param_layout.addWidget(self.chk_equalize_rows)
 
         flat_field_row = QHBoxLayout()
         flat_field_row.addWidget(QLabel("平场校正"))
@@ -506,6 +511,7 @@ class StitchingPage(QWidget):
             blend_overlaps=self.chk_blend_overlaps.isChecked(),
             flat_field=mode != "off",
             flat_field_reference=self._flat_field_references if mode == "reference" else None,
+            equalize_rows=self.chk_equalize_rows.isChecked(),
         )
 
     def _update_preview_for_current(self, reset_view: bool = True):

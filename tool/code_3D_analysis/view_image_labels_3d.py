@@ -1,7 +1,7 @@
-"""Open registered images and instance labels together in a napari 3D viewer.
+"""Open images, instance labels, or both in a napari 3D viewer.
 
-Run without arguments for the input dialog, or pass --image PATH --labels PATH.
-Each path can independently be a TIFF volume or a directory of individual slices.
+Run without arguments for the input dialog, or pass --image PATH, --labels PATH, or both.
+Each supplied path can be a TIFF volume or a directory of individual slices.
 """
 import argparse
 from pathlib import Path
@@ -122,23 +122,35 @@ def load_pair(image_path, label_path):
     return image, labels
 
 
-def show_pair(image_path, label_path, spacing):
+def show_volumes(image_path, label_path, spacing):
     import napari
 
     if len(spacing) != 3 or not all(np.isfinite(s) and s > 0 for s in spacing):
         raise ValueError("Z、Y、X 间距必须为有限正数。")
-    image, labels = load_pair(image_path, label_path)
-    viewer = napari.Viewer(title="原图与实例标签", ndisplay=3, show=False)
+    image = labels = None
+    if image_path and label_path:
+        image, labels = load_pair(image_path, label_path)
+    elif image_path:
+        image, _ = load_volume(image_path)
+    elif label_path:
+        labels, _ = load_volume(label_path, labels=True)
+    else:
+        raise ValueError("请至少选择原图或实例标签中的一项。")
+
+    viewer = napari.Viewer(title="三维视图", ndisplay=3, show=False)
     try:
-        options = dict(scale=spacing, rgb=False, rendering="mip", opacity=0.22, blending="additive")
-        if image.ndim == 3:
-            viewer.add_image(image, name="原图", **options)
-        else:
-            colors = ["red", "green", "blue", "magenta", "cyan", "yellow"]
-            for c in range(image.shape[-1]):
-                viewer.add_image(image[..., c], name=f"原图 C{c + 1}",
-                                 colormap=colors[c % len(colors)], **options)
-        viewer.add_labels(labels, name="实例标签", scale=spacing, opacity=0.95, rendering="iso_categorical")
+        if image is not None:
+            options = dict(scale=spacing, rgb=False, rendering="mip", blending="additive",
+                           opacity=0.22 if labels is not None else 1.0)
+            if image.ndim == 3:
+                viewer.add_image(image, name="原图", **options)
+            else:
+                colors = ["red", "green", "blue", "magenta", "cyan", "yellow"]
+                for c in range(image.shape[-1]):
+                    viewer.add_image(image[..., c], name=f"原图 C{c + 1}",
+                                     colormap=colors[c % len(colors)], **options)
+        if labels is not None:
+            viewer.add_labels(labels, name="实例标签", scale=spacing, opacity=0.95, rendering="iso_categorical")
         viewer.dims.axis_labels = ("Z", "Y", "X")
         viewer.camera.angles = (0, 25, 45)
         viewer.reset_view()
@@ -156,7 +168,7 @@ def select_inputs(image_path, label_path, spacing):
     )
 
     dialog = QDialog()
-    dialog.setWindowTitle("打开三维原图与实例标签")
+    dialog.setWindowTitle("打开三维图像或标签")
     dialog.resize(700, 175)
     layout = QVBoxLayout(dialog)
     form = QFormLayout()
@@ -181,7 +193,7 @@ def select_inputs(image_path, label_path, spacing):
             button = QPushButton(text)
             button.clicked.connect(lambda checked=False, value=directory: browse(value))
             row.addWidget(button)
-        form.addRow(title, row)
+        form.addRow(f"{title}（可选）", row)
         return field
 
     images = path_row("原图", image_path)
@@ -203,13 +215,13 @@ def select_inputs(image_path, label_path, spacing):
     launch.clicked.connect(dialog.accept)
     while dialog.exec():
         paths = [field.text().strip().strip('"') for field in (images, labels)]
-        if all(paths):
+        if any(paths):
             try:
-                return show_pair(*paths, tuple(box.value() for box in scales))
+                return show_volumes(*paths, tuple(box.value() for box in scales))
             except (OSError, ValueError) as exc:
                 QMessageBox.warning(dialog, "无法打开数据", str(exc))
         else:
-            QMessageBox.warning(dialog, "请选择数据", "请同时选择原图和实例标签。")
+            QMessageBox.warning(dialog, "请选择数据", "请至少选择原图或实例标签中的一项。")
     return None
 
 
@@ -226,9 +238,9 @@ def main():
     from napari.qt import get_qapp
 
     get_qapp()
-    if args.image and args.labels:
+    if args.image or args.labels:
         try:
-            viewer = show_pair(args.image, args.labels, tuple(args.spacing))
+            viewer = show_volumes(args.image, args.labels, tuple(args.spacing))
         except (OSError, ValueError) as exc:
             parser.exit(1, f"{exc}\n")
     else:

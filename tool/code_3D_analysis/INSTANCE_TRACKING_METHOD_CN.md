@@ -354,8 +354,9 @@ D 表示一个真实区域，E 表示无检测的空白标签层。
 ## 9. 交付文件与仓库状态
 
 - func_cell_tracking_v2.py：改进后的实例追踪核心。
-- vis_3d_tracking.py、napari_viewer.py：改用实际匹配标签映射。
-- run_tracking_v2.py：合并冲突计数兼容。
+- old/vis_3d_tracking.py、old/napari_viewer.py：使用实际匹配标签映射的历史演示。
+- old/run_tracking_v2.py：生成合成数据的追踪分析图。
+- track_registered_labels.py：实际切片的文件夹选择、批量追踪与导出，使用方式见 [README](README.md)。
 - tests/test_instance_tracking.py：针对性算法回归测试。
 - INSTANCE_TRACKING_METHOD_CN.md：本报告。
 

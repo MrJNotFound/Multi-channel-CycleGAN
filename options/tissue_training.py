@@ -22,6 +22,14 @@ def validate_options(opt):
         raise ValueError('裁剪前缩放边长必须大于或等于裁剪边长。')
     if not math.isfinite(opt.lr) or opt.lr <= 0 or not 0 < opt.val_fraction < 1:
         raise ValueError('学习率必须为正数，验证比例必须介于 0 与 1 之间。')
+    if not 0 <= opt.photo_prob <= 1:
+        raise ValueError('光照增强概率应在 0 到 1 之间。')
+    if not 0 <= opt.brightness_delta <= 255:
+        raise ValueError('亮度偏移幅度应在 0 到 255 个灰度级之间。')
+    if not 0 <= opt.contrast_delta <= 1 or not 0 <= opt.saturation_delta <= 1:
+        raise ValueError('对比度和饱和度幅度应在 0 到 1 之间。')
+    if not 0 <= opt.gamma_delta < 1:
+        raise ValueError('Gamma 幅度应大于等于 0 且小于 1。')
     image_dir, mask_dir = pair_directories(opt.root, opt.domain, opt.layout)
     for path in (image_dir, mask_dir):
         if not path.is_dir():
@@ -47,6 +55,12 @@ def build_parser():
     parser.add_argument('--size', type=int, default=256)
     parser.add_argument('--sampling', choices=['resize', 'native_crop', 'resize_and_crop'], default='resize')
     parser.add_argument('--resize_size', type=int, default=1024, help='side before cropping in resize_and_crop mode')
+    photo = parser.add_argument_group('training image augmentation')
+    photo.add_argument('--photo_prob', type=float, default=0.75, help='probability per training patch (0 disables)')
+    photo.add_argument('--brightness_delta', type=float, default=24, help='maximum additive shift in 8-bit levels')
+    photo.add_argument('--contrast_delta', type=float, default=0.15, help='maximum contrast factor deviation from 1')
+    photo.add_argument('--gamma_delta', type=float, default=0.15, help='maximum gamma exponent deviation from 1')
+    photo.add_argument('--saturation_delta', type=float, default=0.10, help='maximum H&E saturation factor deviation from 1')
     parser.add_argument('--layout', choices=['segmentation', 'labeled'], default='segmentation')
     parser.add_argument('--val_fraction', type=float, default=0.15)
     parser.add_argument('--device', choices=['auto', 'cpu', 'cuda'], default='auto')

@@ -75,14 +75,24 @@ class CompositionUITests(unittest.TestCase):
         ))
         load_size = editor(app.common_body, app.field_vars["load_size"])
         self.assertNotIsInstance(load_size, ttk.Combobox)
+        self.assertFalse(load_size.instate(("disabled",)))
 
+        app.field_vars["load_size"].set("512")
         preprocess.current(1)
+        self.assertTrue(load_size.instate(("disabled",)))
         app.capture_fields()
         command = build_command("train", model, "dual_channel", {**app.values, "dataroot": "."})
         self.assertEqual(command[command.index("--preprocess") + 1], "crop")
+        self.assertNotIn("--load_size", command)
 
         dialog = AdvancedDialog(app)
         try:
+            sizes = dialog.pages["数据与增强"].content
+            expert_load_size = editor(sizes, dialog.variables["load_size"])
+            self.assertTrue(expert_load_size.instate(("disabled",)))
+            dialog.variables["preprocess"].set("resize_and_crop")
+            self.assertFalse(expert_load_size.instate(("disabled",)))
+            self.assertEqual(dialog.variables["load_size"].get(), "512")
             networks = dialog.pages["网络结构"].content
             generator = editor(networks, dialog.variables["netG"])
             self.assertEqual(generator["values"], ("resnet_9blocks", "resnet_6blocks"))

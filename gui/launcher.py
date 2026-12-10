@@ -663,6 +663,15 @@ def coerce_bool(value: Any) -> bool:
     return bool(value)
 
 
+def preprocess_size_fields(mode: str) -> tuple[str, ...]:
+    if mode == "crop":
+        return ("crop_size",)
+    if mode == "none":
+        return ()
+    # The width-based modes also use crop_size as the minimum scaled height.
+    return ("load_size", "crop_size")
+
+
 def default_values(task: str, model_module: str, dataset_mode: str) -> dict[str, Any]:
     _, specs = option_specs(task, model_module, dataset_mode)
     values = {spec.dest: spec.default for spec in specs}
@@ -776,6 +785,10 @@ def build_command(
     if errors:
         raise ValueError("\n".join(errors))
     parser, specs = option_specs(task, model_module, dataset_mode, enriched)
+    mode = enriched.get("preprocess") or parser.get_default("preprocess")
+    for field in ("load_size", "crop_size"):
+        if field not in preprocess_size_fields(mode):
+            enriched.pop(field, None)
     args = build_cli_args(parser, specs, enriched)
     args.extend(["--model", parser_model, "--dataset_mode", dataset_mode])
     if task == "inference":
@@ -961,13 +974,21 @@ def validate_configuration(
     except ValueError:
         errors.append("批大小必须是整数。")
     if not tiled:
-        try:
-            load_size = int(str(values.get("load_size", 0)))
-            crop_size = int(str(values.get("crop_size", 0)))
-            if "crop" in str(values.get("preprocess", "")) and load_size < crop_size:
-                errors.append("启用裁剪时，载入尺寸不能小于裁剪尺寸。")
-        except ValueError:
-            errors.append("载入尺寸和裁剪尺寸必须是整数。")
+        preprocess = values.get("preprocess") or (
+            "crop" if dataset_mode == "labeled_unaligned" else "resize_and_crop"
+        )
+        sizes = {}
+        for field in preprocess_size_fields(preprocess):
+            try:
+                size = int(str(values[field]))
+                if size <= 0:
+                    raise ValueError
+                sizes[field] = size
+            except (KeyError, ValueError):
+                errors.append(f"{option_label(field)}必须是正整数。")
+        if preprocess in ("resize_and_crop", "scale_width_and_crop") and len(sizes) == 2:
+            if sizes["load_size"] < sizes["crop_size"]:
+                errors.append("缩放后再裁剪时，载入尺寸不能小于裁剪尺寸。")
 
     gpu_ids = str(values.get("gpu_ids", "-1")).replace(" ", "")
     if not re.fullmatch(r"-1|\d+(?:,\d+)*", gpu_ids):
